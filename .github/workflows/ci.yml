@@ -82,11 +82,19 @@ jobs:
   srt-sandbox:
     # Runs the container-free sandbox engine for real: the settings Hetzer generates are checked against
     # Anthropic's sandbox-runtime (sandbox-exec on macOS, bubblewrap on Linux), including the network allowlist.
+    # The check names stay srt-sandbox (ubuntu-latest) / (macos-latest); only the Linux runner is pinned.
+    # On ubuntu-26.04 srt 0.0.78's seccomp helper is refused a nested user namespace
+    # ("nested userns is capability-restricted"), so the job runs on 24.04, the image srt was tested on.
+    name: srt-sandbox (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-24.04
+          - os: macos-latest
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
     env:
       SRT_VERSION: 0.0.78 # keep in sync with SRT_TESTED_VERSION in cli/vault/srt-sandbox.mjs
     steps:
