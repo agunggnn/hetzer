@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import tls from "node:tls";
 
 import { parseArguments } from "./exec.mjs";
 import { Grimoire } from "./hetzer-vault.mjs";
@@ -348,10 +349,15 @@ test("srt network allowlist: a listed host is reachable and an unlisted one is n
     try {
         const project = path.join(home, "proj");
         fs.mkdirSync(project);
+        // curl checks certificates against Node's bundled roots, not the host store. On macOS, curl asks trustd
+        // for a root its own bundle lacks, and srt blocks trustd unless its weaker network isolation is on,
+        // which Hetzer does not enable. This test is about the allowlist, so the host trust store stays out of it.
+        const caFile = path.join(project, "ca-roots.pem");
+        fs.writeFileSync(caFile, `${tls.rootCertificates.join("\n")}\n`);
         writeSrtSettings(run.settingsFile, buildSrtSettings({
             mountDir: project, homeDir: home, tmpDir: run.tmpDir, settingsFile: run.settingsFile, allowHosts: ["example.com"],
         }));
-        const sandboxed = (url) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command: "curl", commandArgs: ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", url] }), {
+        const sandboxed = (url) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command: "curl", commandArgs: ["-sS", "--cacert", caFile, "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", url] }), {
             cwd: project, encoding: "utf8", timeout: 60000,
             env: { PATH: process.env.PATH, HOME: home, LANG: "C", TMPDIR: run.tmpDir },
         });

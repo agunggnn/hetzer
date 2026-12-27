@@ -85,7 +85,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Ubuntu stays on 24.04: on the 26.04 image bubblewrap is refused the nested user namespace srt's
+        # seccomp step needs ("nested userns is capability-restricted"), so every enforcement test fails there.
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
       SRT_VERSION: 0.0.78 # keep in sync with SRT_TESTED_VERSION in cli/vault/srt-sandbox.mjs
