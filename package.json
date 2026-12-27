@@ -1,6 +1,6 @@
 {
   "name": "@agunggnn/hetzer",
-  "version": "0.6.1",
+  "version": "0.7.1",
   "description": "Local credential safety for AI-assisted workflows with an encrypted vault, scoped injection, output redaction, MCP proxy, and agent guidance.",
   "bin": {
     "hetzer": "cli/bin/hetzer.js"
@@ -20,11 +20,11 @@
     "sdk",
     "scripts/check.mjs",
     "scripts/verify-evidence.mjs",
-    "scripts/publish.mjs",
     "scripts/publish-github.mjs",
     "scripts/build-package.mjs",
     "scripts/package-stage.mjs",
     "scripts/render-banner.mjs",
+    "docs/agent-sandbox.md",
     "docs/agent-sandbox-threat-model.md",
     "docs/architecture.md",
     "docs/audit-event-schema.md",
@@ -36,6 +36,7 @@
     "docs/mcp-guide.md",
     "docs/sdk-contract.md",
     "docs/upgrade-0.6.md",
+    "docs/upgrade-0.7.md",
     "docs/vault-format.md",
     "docs/system-logic-and-progress.md",
     "docs/value-benchmark.md",
@@ -78,7 +79,7 @@
     "url": "https://github.com/agunggnn/hetzer/issues"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": "^22.13.0 || >=23.4.0"
   },
   "scripts": {
     "check": "node scripts/check.mjs",
@@ -90,7 +91,6 @@
     "render:banner": "node scripts/render-banner.mjs",
     "hetzer": "node cli/bin/hetzer.js",
     "publish:github": "node scripts/publish-github.mjs",
-    "publish:npm": "node scripts/publish.mjs",
     "publish-pkg": "node scripts/publish-github.mjs"
   },
   "preferGlobal": true,

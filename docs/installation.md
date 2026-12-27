@@ -1,7 +1,7 @@
 # Hetzer: Complete Installation & Setup Guide
 
 > **Target OS**: Ubuntu/Debian, RHEL/CentOS, Windows (WSL2/Native), macOS (Apple Silicon & Intel)  
-> **Node.js**: >= 22.5.0  
+> **Node.js**: `^22.13.0 || >=23.4.0` (the current 22 or 24 LTS works)  
 > **Docker (Optional for Full Stack)**: Engine >= 24.0, Docker Compose >= v2.20  
 > **Headless Mode**: no Docker required; the Node CLI consumes resources only while invoked
 > **Documentation Type**: Modular Reference & Step-by-Step Tutorial
@@ -26,7 +26,7 @@
 5. [Pre-flight Diagnostics (`hetzer doctor`)](#5-pre-flight-diagnostics-hetzer-doctor)
 6. [Project Initialization & Secret Setup](#6-project-initialization--secret-setup)
 7. [Starting Services & Active Healthchecks](#7-starting-services--active-healthchecks)
-8. [Multi-Container Fleet Ops (Jagdpanzer Delegation)](#8-multi-container-fleet-ops-jagdpanzer-delegation)
+8. [Removed: Multi-Container Stack Commands](#8-removed-multi-container-stack-commands)
 9. [Updating & Maintenance](#9-updating--maintenance)
 10. [Uninstallation & Teardown](#10-uninstallation--teardown)
 11. [Troubleshooting & FAQ](#11-troubleshooting--faq)
@@ -39,7 +39,7 @@ Hetzer is engineered for high density and low memory consumption. It does not re
 
 | Mode | System Profile | RAM Consumption | Docker Required? |
 |---|---|---|---|
-| **Headless Armor & Skills** | Any machine with Node.js >= 22.5 | **< 10 MiB RAM** | ❌ **No (0 Docker)** |
+| **Headless Armor & Skills** | Any machine with Node.js >= 22.13 | **< 10 MiB RAM** | ❌ **No (0 Docker)** |
 | **Full Stack (Core + 9Router)** | 1 Core CPU, 1.0 GiB RAM | ~200 MiB active | ✅ Yes (Docker Compose v2) |
 | **Ephemeral Sandbox Isolation** | Docker or Podman engine | Transient (< 50 MiB) | ✅ Optional (`hetzer exec --sandbox`) |
 
@@ -47,7 +47,7 @@ Hetzer is engineered for high density and low memory consumption. It does not re
 
 ## 2. 60-Second Quickstart
 
-If your machine has Node.js (>= 22.5), run instantly without permanent installation:
+If your machine has Node.js (>= 22.13), run instantly without permanent installation:
 
 ```bash
 # 1. Install credential-safety guidance for supported local agents
@@ -60,8 +60,8 @@ npx hetzer hook install
 npx hetzer creds set openai-api-key
 ```
 
-Hetzer no longer starts container stacks. `hetzer up`, `hetzer down` and `hetzer tui` were removed and print a pointer
-to [Jagdpanzer](https://github.com/agunggnn/jagdpanzer), which runs multi-container stacks.
+Hetzer no longer starts container stacks. `hetzer up`, `hetzer down` and `hetzer tui` were removed in 0.6.0 and print a
+removal notice.
 
 ---
 
@@ -174,9 +174,9 @@ irm https://raw.githubusercontent.com/agunggnn/hetzer/main/install.ps1 | iex
 
 Run any command on-demand without installing globally:
 ```bash
-npx --registry=https://npm.pkg.github.com @agunggnn/hetzer skill install
-npx --registry=https://npm.pkg.github.com @agunggnn/hetzer hook install
-npx --registry=https://npm.pkg.github.com @agunggnn/hetzer creds list
+npx hetzer skill install
+npx hetzer hook install
+npx hetzer creds list
 ```
 
 ---
@@ -184,12 +184,19 @@ npx --registry=https://npm.pkg.github.com @agunggnn/hetzer creds list
 ### Method C: Global CLI via npm (Recommended)
 
 ```bash
-npm install -g @agunggnn/hetzer --registry=https://npm.pkg.github.com
+npm install -g hetzer
 # or install directly from GitHub repository:
 npm install -g git+https://github.com/agunggnn/hetzer.git
+# or from the GitHub Packages mirror (needs an npm login to GitHub Packages with a read:packages token):
+npm install -g @agunggnn/hetzer --registry=https://npm.pkg.github.com
 ```
 
-> ⚠️ **Note on unscoped package**: The legacy unscoped `hetzer` package on npmjs is pinned to `v0.4.5`. Always install from `@agunggnn/hetzer` (`--registry=https://npm.pkg.github.com`) or `git+https://github.com/agunggnn/hetzer.git` to get the latest security features and fixes.
+> **Release channel**: `hetzer` on npmjs is the primary package. The release workflow stages each version through
+> npm trusted publishing (no npm token is stored in the repository), a maintainer approves it with 2FA, and it carries
+> npm provenance that names the commit and workflow run that built it. Check installed versions with
+> `npm audit signatures` in a project that depends on `hetzer`. Provenance shows where a package was built; it is not a
+> review of its code. Versions 0.5.0 to 0.6.1 were not published to npmjs; they are on GitHub Releases and GitHub
+> Packages.
 
 Verify the binary is available:
 ```bash
@@ -223,7 +230,7 @@ hetzer doctor --fix
 ```
 
 The doctor command checks:
-- ✅ Node.js version compatibility (`>= 22.5.0` for built-in `node:sqlite`).
+- ✅ Node.js version compatibility (`^22.13.0 || >=23.4.0`, so built-in `node:sqlite` loads without a flag).
 - ✅ Docker Engine daemon liveness.
 - ✅ Docker Compose v2 plugin availability.
 - ✅ Non-root user permissions for `/var/run/docker.sock`.
@@ -259,13 +266,13 @@ cd my-hetzer-instance
 ## 7. Starting Services & Active Healthchecks
 
 This section described `hetzer up --wait` and `hetzer tui`. Both were removed together with the Compose runner; each
-now prints a pointer to [Jagdpanzer](https://github.com/agunggnn/jagdpanzer) and exits with code 1. See the next section for what Hetzer still runs.
+now prints a removal notice and exits with code 1. See the next section for what Hetzer still runs.
 
 ---
 
-## 8. Multi-Container Fleet Ops (Jagdpanzer Delegation)
+## 8. Removed: Multi-Container Stack Commands
 
-Multi-container stack orchestration (databases, persistent memory engines, and multi-service topologies) is cleanly separated from Hetzer and maintained in [**Jagdpanzer**](https://github.com/agunggnn/jagdpanzer).
+Multi-container stack orchestration (databases, persistent memory engines, and multi-service topologies) was removed from Hetzer in 0.6.0 and has no replacement in this project.
 
 Hetzer operates strictly as a lightweight single-command runtime armor, stream redactor, and container sandbox:
 ```bash
@@ -276,7 +283,7 @@ hetzer exec --sandbox alpine:latest -- python -c "print('hello')"
 hetzer exec --allow api-key -- python script.py
 ```
 
-For persistent cognitive memory pipelines, multi-service Docker Compose clusters, and automated microservice networks, please deploy via [Jagdpanzer](https://github.com/agunggnn/jagdpanzer).
+Run memory pipelines, Docker Compose clusters and similar stacks with Docker Compose or your own tooling. Hetzer can still mediate the credentials they need through `hetzer exec`.
 
 ---
 
@@ -291,12 +298,11 @@ only print the command below, and `hetzer version --check` prints the installed 
 hetzer version
 
 # Upgrade Hetzer CLI:
-npm install -g @agunggnn/hetzer
+npm install -g hetzer@latest
 ```
 
 ### Update Docker Container Digests (Removed)
-`hetzer update <module>` was removed with the module system. Container stacks and their image digests are managed in
-[Jagdpanzer](https://github.com/agunggnn/jagdpanzer).
+`hetzer update <module>` was removed with the module system. Hetzer no longer manages container stacks or their image digests.
 
 ### Backup Grimoire Vault
 ```bash

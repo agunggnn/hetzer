@@ -21,15 +21,18 @@ import { computeAuditEntryHash, GENESIS_HASH, recordAuditEvent, rotateAuditLedge
 import { createStreamSanitizer, executeProcess, prepareExecutionEnvironment, sanitizeStreamOutput } from "../cli/vault/exec.mjs";
 import { loadBrokerPolicy, openHttpCredentialBroker, startHttpCredentialBroker, validateBrokerPolicy } from "../cli/vault/http-broker.mjs";
 import { resolveSecretEnvironment } from "../cli/vault/secret-env.mjs";
-import { detectAgentAncestor, setCredential } from "../cli/vault/creds.mjs";
+import { assertInteractiveHumanSession, detectAgentAncestor, setCredential } from "../cli/vault/creds.mjs";
 import { scanText, redactAndVault } from "../cli/vault/sniffer.mjs";
 import { scanAddedLines } from "../cli/core/git-hook.mjs";
-import { isCanaryCredential, triggerCanaryAlert } from "../cli/vault/canary.mjs";
-import { computeAuditMac, Grimoire, RETIRED_MASTER_KEY_ALIAS, resolveMasterKey, VAULT_FORMAT_VERSION } from "../cli/vault/hetzer-vault.mjs";
+import { isCanaryCredential, listExternalCanaries, plantExternalCanary, removeExternalCanary, triggerCanaryAlert } from "../cli/vault/canary.mjs";
+import { computeAuditMac, Grimoire, isolateMasterKey, RETIRED_MASTER_KEY_ALIAS, resolveMasterKey, VAULT_FORMAT_VERSION } from "../cli/vault/hetzer-vault.mjs";
+import { initializeProject, main as hetzerMain } from "../cli/core/cli.mjs";
+import { parseEnv } from "../cli/core/env.mjs";
 import * as sdk from "../sdk/index.mjs";
 import { createHetzer, SDK_ERROR_CODES } from "../sdk/index.mjs";
 import { createToolCatalog } from "../cli/mcp/catalog.mjs";
-import { DEFAULT_SANDBOX_IMAGE, executeSandboxedProcess, resolveSandboxMount } from "../cli/vault/sandbox.mjs";
+import { DEFAULT_SANDBOX_IMAGE, executeSandboxedProcess, resolveSandboxMount, selectSandboxEngine } from "../cli/vault/sandbox.mjs";
+import { buildSrtArgs, buildSrtSettings, createSrtRunDir, detectSrt, writeSrtSettings } from "../cli/vault/srt-sandbox.mjs";
 import {
     assertNoSensitivePathAccess,
     assertNoUntrustedDownloader,
@@ -237,25 +240,41 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
 // Test 3: Process Ancestry Heuristic (5-Generation Inspection)
 // -----------------------------------------------------------------------------
 {
-    const mockAncestorChainWithAgent = ["cmd.exe", "powershell.exe", "code.exe", "explorer.exe"];
+    const mockAncestorChainWithAgent = ["zsh", "Code Helper", "claude", "launchd"];
+    const mockAncestorChainWithEditor = ["cmd.exe", "powershell.exe", "code.exe", "explorer.exe"];
     const mockAncestorChainClean = ["cmd.exe", "powershell.exe", "bash", "init"];
 
     const agentResult = detectAgentAncestor(mockAncestorChainWithAgent);
+    const editorResult = detectAgentAncestor(mockAncestorChainWithEditor);
     const cleanResult = detectAgentAncestor(mockAncestorChainClean);
+    const refused = (ancestor, allowEditorTerminal = false) => {
+        try {
+            assertInteractiveHumanSession({ input: { isTTY: true }, env: {}, ancestor, allowEditorTerminal });
+            return false;
+        } catch {
+            return true;
+        }
+    };
+    const agentRefusedEverywhere = refused(agentResult) && refused(agentResult, true);
+    const editorRefusedForReveal = refused(editorResult);
+    const editorAllowedForInputOnly = !refused(editorResult, true);
+    const cleanAllowed = !refused(cleanResult);
 
-    const pass = agentResult.isAgent === true && cleanResult.isAgent === false;
+    const pass = agentResult.isAgent === true && editorResult.isAgent === false && editorResult.editorProcess === "code.exe"
+        && cleanResult.isAgent === false && !cleanResult.editorProcess
+        && agentRefusedEverywhere && editorRefusedForReveal && editorAllowedForInputOnly && cleanAllowed;
 
     recordTest({
         id: "VERIFY-SEC-003",
         name: "Process Ancestry Name Heuristic",
-        target: "cli/vault/creds.mjs -> detectAgentAncestor()",
+        target: "cli/vault/creds.mjs -> detectAgentAncestor(), assertInteractiveHumanSession()",
         threat: "Autonomous agent invoking 'hetzer creds reveal' through nested subprocess layers to steal plaintext",
-        input: `Agent tree: [${mockAncestorChainWithAgent.join(" -> ")}] vs Clean tree: [${mockAncestorChainClean.join(" -> ")}]`,
-        method: "Feed representative process-name chains into the ancestry name classifier",
-        expected: "Agent ancestors (code, cursor, claude, agy) detected and flagged with isAgent: true; clean trees pass",
-        observed: `Agent chain flagged: ${agentResult.isAgent} (${agentResult.processName || "none"}). Clean chain flagged: ${cleanResult.isAgent}.`,
+        input: `Agent tree: [${mockAncestorChainWithAgent.join(" -> ")}], editor tree: [${mockAncestorChainWithEditor.join(" -> ")}], clean tree: [${mockAncestorChainClean.join(" -> ")}]`,
+        method: "Classify representative process-name chains, then run the human guard on each with and without allowEditorTerminal",
+        expected: "An agent name (claude, agy, opencode, copilot) wins over an editor name and is refused everywhere; an editor-only tree (code, cursor) is refused for reveal and allowed only for input-only operations; a clean tree is allowed",
+        observed: `Agent chain: isAgent ${agentResult.isAgent} (${agentResult.processName || "none"}), refused everywhere ${agentRefusedEverywhere}. Editor chain: isAgent ${editorResult.isAgent}, editor ${editorResult.editorProcess || "none"}, refused for reveal ${editorRefusedForReveal}, allowed for input-only ${editorAllowedForInputOnly}. Clean chain allowed: ${cleanAllowed}.`,
         pass,
-        boundary: "This protocol tests name classification, not live Windows/macOS/Linux process collection or an OS security boundary.",
+        boundary: "This protocol tests name classification and the guard decision, not live Windows/macOS/Linux process collection or an OS security boundary. A process that detaches from its parent leaves the inspected ancestry.",
     });
 }
 
@@ -563,6 +582,8 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
 
     let rawDeniedBlocked = false;
     let rawAllowedPrepared = false;
+    let rawHostBoundHerePrepared;
+    let rawHostBoundElsewhereBlocked = false;
 
     try {
         try {
@@ -599,22 +620,50 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
         });
 
         rawAllowedPrepared = envResult?.env?.MY_TOKEN === "synthetic-secret-raw-val";
+
+        // A host binding narrows the raw grant: this host prepares, another host is refused.
+        const prepareRaw = () => prepareExecutionEnvironment({
+            root: tempDir,
+            envFile,
+            allowNames: ["denied-raw-cred"],
+            allowRawUnmediated: ["denied-raw-cred"],
+            command: "node",
+            brokerPolicyFiles: [],
+        }, {
+            baseEnv: { HETZER_GRIMOIRE_KEY: masterKey },
+        });
+        const setBindHosts = (bindHosts) => {
+            const vaultHost = new Grimoire({ dbPath: path.join(tempDir, "data", "hetzer-vault.db"), masterKey });
+            try {
+                vaultHost.update("denied-raw-cred", { bindHosts });
+            } finally {
+                vaultHost.close();
+            }
+        };
+        setBindHosts([os.hostname()]);
+        rawHostBoundHerePrepared = (await prepareRaw())?.env?.MY_TOKEN === "synthetic-secret-raw-val";
+        setBindHosts(["not-this-host.invalid"]);
+        try {
+            await prepareRaw();
+        } catch (err) {
+            rawHostBoundElsewhereBlocked = err.code === "ERR_HOST_BINDING_MISMATCH";
+        }
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
 
-    const pass = rawDeniedBlocked && rawAllowedPrepared;
+    const pass = rawDeniedBlocked && rawAllowedPrepared && rawHostBoundHerePrepared && rawHostBoundElsewhereBlocked;
     recordTest({
         id: "VERIFY-SEC-008",
         name: "Caller-Supplied Raw Injection Request Boundary",
         target: "cli/vault/exec.mjs -> prepareExecutionEnvironment()",
         threat: "Untrusted agent requests unmediated raw plaintext secret injection via --allow-raw-unmediated without operator vault grant",
-        input: "Execution request with --allow-raw-unmediated for credential with rawInjection: 'deny', followed by operator granting rawInjection: 'allow'",
-        method: "Attempt prepareExecutionEnvironment with raw injection on ungranted credential; assert ERR_RAW_UNMEDIATED_DENIED_BY_GRANT; update grant to allow and assert success",
-        expected: "Request rejected with ERR_RAW_UNMEDIATED_DENIED_BY_GRANT when vault grant is deny; succeeds only when vault grant has rawInjection: 'allow'",
-        observed: `rawDeniedBlocked: ${rawDeniedBlocked}. rawAllowedPrepared: ${rawAllowedPrepared}.`,
+        input: "Execution request with --allow-raw-unmediated for credential with rawInjection: 'deny', followed by operator granting rawInjection: 'allow', then binding the grant to this OS hostname and to another host",
+        method: "Attempt prepareExecutionEnvironment with raw injection on ungranted credential; assert ERR_RAW_UNMEDIATED_DENIED_BY_GRANT; update grant to allow and assert success; bind the grant to this host and assert success; bind it to another host and assert ERR_HOST_BINDING_MISMATCH",
+        expected: "Request rejected with ERR_RAW_UNMEDIATED_DENIED_BY_GRANT when vault grant is deny; succeeds only when vault grant has rawInjection: 'allow' and any bindHosts list includes this host; rejected with ERR_HOST_BINDING_MISMATCH otherwise",
+        observed: `rawDeniedBlocked: ${rawDeniedBlocked}. rawAllowedPrepared: ${rawAllowedPrepared}. rawHostBoundHerePrepared: ${rawHostBoundHerePrepared}. rawHostBoundElsewhereBlocked: ${rawHostBoundElsewhereBlocked}.`,
         pass,
-        boundary: "--allow-raw-unmediated is a caller request that is strictly gated by operator-configured vault grants.",
+        boundary: "--allow-raw-unmediated is a caller request that is strictly gated by operator-configured vault grants. The host is the OS hostname of the running process; no flag or option can supply it.",
     });
 }
 
@@ -637,6 +686,20 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
             secret: "secret-action-token-42",
             allowedActions: ["process.start"],
         });
+        vault.create({
+            id: "here-bound-key",
+            projectId: "action-target",
+            secret: "secret-here-bound-43",
+            allowedActions: ["process.start"],
+            bindHosts: [os.hostname()],
+        });
+        vault.create({
+            id: "elsewhere-bound-key",
+            projectId: "action-target",
+            secret: "secret-elsewhere-bound-44",
+            allowedActions: ["process.start"],
+            bindHosts: ["not-this-host.invalid"],
+        });
 
         const missingAction = vault.resolve("proc-only-key");
         const missingActionWithTarget = vault.resolve("proc-only-key", { targetId: "action-target" });
@@ -646,9 +709,12 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
         const checkMissing = missingAction === null && missingActionWithTarget === null;
         const checkUngranted = ungrantedAction === null;
         const checkGranted = grantedAction === "secret-action-token-42";
+        const grantedContext = { targetId: "action-target", action: "process.start" };
+        const hostBoundHereResolves = vault.resolve("here-bound-key", grantedContext) === "secret-here-bound-43";
+        const hostBoundElsewhereRefused = vault.resolve("elsewhere-bound-key", grantedContext) === null;
 
-        pass = checkMissing && checkUngranted && checkGranted;
-        observedMsg = `checkMissing: ${checkMissing}. checkUngranted: ${checkUngranted}. checkGranted: ${checkGranted}.`;
+        pass = checkMissing && checkUngranted && checkGranted && hostBoundHereResolves && hostBoundElsewhereRefused;
+        observedMsg = `checkMissing: ${checkMissing}. checkUngranted: ${checkUngranted}. checkGranted: ${checkGranted}. hostBoundHereResolves: ${hostBoundHereResolves}. hostBoundElsewhereRefused: ${hostBoundElsewhereRefused}.`;
     } finally {
         vault.close();
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -656,15 +722,15 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
 
     recordTest({
         id: "VERIFY-SEC-009",
-        name: "In-Process Grimoire resolve() Action Grant Enforcement (Partial R-05 Mitigation)",
-        target: "cli/vault/hetzer-vault.mjs -> Grimoire.resolve()",
-        threat: "Confused deputy or programmatic caller invokes resolve() without action or with un-granted action to extract plaintext secret",
-        input: "Credential granting allowedActions: ['process.start']; calls with no action, broker.proxy action, and process.start action",
-        method: "Invoke Grimoire.resolve() with missing, un-granted, and granted actions; verify mandatory action enforcement and fail-closed behavior",
-        expected: "resolve() returns null for missing or un-granted actions; returns plaintext secret only for explicit granted action. Note: R-05 remains open until Gate G2 out-of-process engine extraction.",
+        name: "In-Process Grimoire resolve() Action and Host Grant Enforcement (Partial R-05 Mitigation)",
+        target: "cli/vault/hetzer-vault.mjs -> Grimoire.resolve(), hostBindingError()",
+        threat: "Confused deputy or programmatic caller invokes resolve() without action or with un-granted action, or on a host the grant does not list, to extract plaintext secret",
+        input: "Credential granting allowedActions: ['process.start']; calls with no action, broker.proxy action, and process.start action; credentials bound to this OS hostname and to another host",
+        method: "Invoke Grimoire.resolve() with missing, un-granted, and granted actions, and with granted actions for host-bound credentials; verify mandatory action and host enforcement and fail-closed behavior",
+        expected: "resolve() returns null for missing or un-granted actions and for a credential bound to another host; returns plaintext secret only for an explicit granted action on a permitted host. Note: R-05 remains open until Gate G2 out-of-process engine extraction.",
         observed: observedMsg,
         pass,
-        boundary: "Mandatory action grant checking on in-process vault resolution fails closed when action is omitted or ungranted. (R-05 remains open until G2 out-of-process engine boundary).",
+        boundary: "Mandatory action grant checking on in-process vault resolution fails closed when action is omitted or ungranted. Host binding compares bindHosts with the OS hostname reported by the running process, which identifies the machine but is not a hardware attestation: a same-user caller that controls the hostname, or a copy of the vault on a machine given the same name, passes the check. (R-05 remains open until G2 out-of-process engine boundary).",
     });
 }
 
@@ -1444,6 +1510,253 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
         observed: Object.entries(checks).map(([name, value]) => `${name}: ${value}`).join(". ") + ".",
         pass,
         boundary: "The SDK narrows what a well-behaved caller can ask for. Code in the same process or under the same user can still import the vault module, call resolve() or read the database and key store (R-05 stays open for in-process callers; untrusted agents belong out of process in the sandbox). The package exports map limits specifiers, not file access. Lease interfaces are not part of apiVersion 1. Builds from before the format marker do not check it, so an older build can still open and alter a newer vault. The migration is one-way: rows in the dropped tables are counted in the audit record but not copied, and a build that checks the marker at format 1 refuses the migrated vault. The ledger record is written at least once (processes opening at the same moment can each write it) and only by a process that has the key. A legacy JSON vault is reported, not imported.",
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Test 16: The master key stays outside the workspace
+// -----------------------------------------------------------------------------
+{
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-verify-keyhome-"));
+    const homeDir = path.join(scratch, "home");
+    const root = path.join(scratch, "workspace");
+    const legacyRoot = path.join(scratch, "legacy");
+    const listFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const full = path.join(dir, entry.name);
+        return entry.isDirectory() ? listFiles(full) : [full];
+    });
+    const checks = {};
+    try {
+        const first = initializeProject(root, { homeDir });
+        const values = parseEnv(fs.readFileSync(path.join(root, ".env"), "utf8"));
+        const masterKey = fs.readFileSync(first.keyFile, "utf8").trim();
+        checks.keyFileOutsideWorkspace = first.keySource === "instance-file" && path.relative(root, first.keyFile).startsWith("..");
+        checks.keyFileOwnerOnly = process.platform === "win32" || (fs.statSync(first.keyFile).mode & 0o777) === 0o600;
+        checks.noWorkspaceFileHoldsKey = listFiles(root).every((file) => !fs.readFileSync(file).includes(masterKey));
+        checks.envHasOnlyInstanceId = values.HETZER_GRIMOIRE_KEY === undefined && /^[a-f0-9]{32}$/.test(values.HETZER_INSTANCE_ID || "");
+        checks.keyResolves = resolveMasterKey({ envValues: values, homeDir }) === masterKey;
+        initializeProject(root, { homeDir });
+        checks.reinitKeepsKey = fs.readFileSync(first.keyFile, "utf8").trim() === masterKey;
+        fs.rmSync(first.keyFile);
+        try {
+            initializeProject(root, { homeDir });
+            checks.lostKeyRefused = false;
+        } catch (error) {
+            checks.lostKeyRefused = error.code === "ERR_MASTER_KEY_NOT_FOUND";
+        }
+
+        const legacyKey = ["verify", "legacy", "env", "key", "0123456789"].join("-");
+        fs.mkdirSync(legacyRoot, { recursive: true });
+        fs.writeFileSync(path.join(legacyRoot, ".env"), `HETZER_GRIMOIRE_KEY=${legacyKey}\n`);
+        const isolated = isolateMasterKey({ root: legacyRoot, homeDir });
+        const legacyValues = parseEnv(fs.readFileSync(path.join(legacyRoot, ".env"), "utf8"));
+        checks.isolateKeyMovesLegacyKey = legacyValues.HETZER_GRIMOIRE_KEY === undefined
+            && fs.readFileSync(isolated.isolatedFile, "utf8").trim() === legacyKey
+            && resolveMasterKey({ envValues: legacyValues, homeDir }) === legacyKey;
+        checks.execGuardNamesKeyFiles = isSensitivePathAccess(`cat ${path.join("~", ".hetzer", "keys", "a.key")}`)
+            && isSensitivePathAccess(`cat ${path.join("~", ".hetzer", "grimoire.key")}`);
+    } finally {
+        fs.rmSync(scratch, { recursive: true, force: true });
+    }
+    const pass = Object.values(checks).every(Boolean);
+
+    recordTest({
+        id: "VERIFY-SEC-016",
+        name: "Master Key Kept Outside the Workspace",
+        target: "cli/core/cli.mjs -> initializeProject(); cli/vault/hetzer-vault.mjs -> locateMasterKey(), writeInstanceKey(), isolateMasterKey(); cli/vault/exec-policy.mjs -> SENSITIVE_HOST_PATTERNS",
+        threat: "A tool or model that can read the workspace (a coding agent, a compromised dependency, a sandbox that mounts the project) reads the master key next to the encrypted vault and decrypts every credential",
+        input: "A fresh workspace initialized with a temporary home directory; a workspace whose .env holds a key from an earlier build; a command string naming the key files",
+        method: "Initialize, scan every file under the workspace for the key bytes, check the key file mode, resolve the key, re-initialize, delete the key file and initialize again; isolate the legacy key and resolve it; classify the command strings",
+        expected: "The key is written only to ~/.hetzer/keys/<instance-id>.key with mode 0600 and no workspace file holds it; .env records only the non-secret instance id; re-initializing keeps the key; a missing key over an existing vault is refused with ERR_MASTER_KEY_NOT_FOUND instead of being replaced; isolate-key moves a legacy key out of .env; exec flags commands that name the key files",
+        observed: Object.entries(checks).map(([name, value]) => `${name}: ${value}`).join(". ") + ".",
+        pass,
+        boundary: "This removes the key from the workspace, not from the user account: any process running as the same OS user can still read ~/.hetzer/keys. It helps when the reader sees only the workspace (a sandbox that mounts the project, a repository upload, a backup of the project folder). A key supplied in HETZER_GRIMOIRE_KEY is never written to disk. Workspaces initialized before 0.7.0 keep their key in .env until 'hetzer creds isolate-key' moves it. The exec check matches command text, so a script that builds the path at run time is not caught; run untrusted code in the sandbox.",
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Test 17: Container-free srt sandbox settings and engine selection
+// -----------------------------------------------------------------------------
+{
+    const scratch = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-verify-srt-")));
+    const home = path.join(scratch, "home");
+    const project = path.join(home, "proj");
+    const run = createSrtRunDir();
+    const checks = {};
+    let enforcement = "not run: srt is not installed on this host";
+    try {
+        fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+        fs.mkdirSync(path.join(project, ".git", "hooks"), { recursive: true });
+        fs.writeFileSync(path.join(home, ".ssh", "id_ed25519"), "synthetic-not-a-key\n");
+        fs.writeFileSync(path.join(project, ".env"), "API_KEY=secretRef:x\n");
+        fs.writeFileSync(path.join(project, "readme.txt"), "project-file\n");
+        const plan = resolveSandboxMount({ mountDir: project, root: project, envFile: path.join(project, ".env"), homeDir: home });
+        const settings = buildSrtSettings({ mountDir: plan.mountDir, masks: plan.masks, homeDir: home, tmpDir: run.tmpDir, settingsFile: run.settingsFile });
+        checks.homeReadDenied = settings.filesystem.denyRead.includes(home) && settings.filesystem.denyRead.includes(path.join(home, ".ssh"));
+        checks.projectReadAllowed = settings.filesystem.allowRead.includes(plan.mountDir);
+        checks.workspaceEnvHidden = settings.filesystem.denyRead.includes(path.join(project, ".env"));
+        checks.writesConfined = settings.filesystem.allowWrite.every((entry) => entry === plan.mountDir || entry === run.tmpDir)
+            && !settings.filesystem.allowWrite.includes(fs.realpathSync.native(os.tmpdir()));
+        checks.noNetworkByDefault = settings.network.allowedDomains.length === 0;
+        const refused = (fn) => { try { fn(); return false; } catch (error) { return Boolean(error.code); } };
+        checks.credentialStoreReopenRefused = refused(() => buildSrtSettings({ mountDir: project, homeDir: home, tmpDir: run.tmpDir, allowRead: [path.join(home, ".ssh")] }));
+        checks.homeWriteRefused = refused(() => buildSrtSettings({ mountDir: project, homeDir: home, tmpDir: run.tmpDir, allowWrite: [home] }));
+        checks.wildcardHostRefused = refused(() => buildSrtSettings({ mountDir: project, homeDir: home, tmpDir: run.tmpDir, allowHosts: ["*"] }));
+        const docker = () => ({ status: 0, stdout: "1.0.0" });
+        checks.allowlistSelectsSrt = selectSandboxEngine({ sandboxAllowHosts: ["api.github.com"] }, { execSyncFn: docker, baseEnv: {}, platform: "linux" }).type === "srt";
+        checks.allowlistWithContainerRefused = refused(() => selectSandboxEngine({ sandboxEngine: "docker", sandboxAllowHosts: ["api.github.com"] }, { execSyncFn: docker, baseEnv: {}, platform: "linux" }));
+
+        const realSrt = detectSrt();
+        if (realSrt.ok) {
+            writeSrtSettings(run.settingsFile, settings);
+            const sandboxed = (command, args) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command, commandArgs: args }), {
+                cwd: plan.mountDir, encoding: "utf8", timeout: 60000, env: { PATH: process.env.PATH, HOME: home, LANG: "C", TMPDIR: run.tmpDir },
+            });
+            const real = {
+                projectReadable: sandboxed("cat", [path.join(project, "readme.txt")]).stdout.includes("project-file"),
+                sshKeyUnreadable: sandboxed("cat", [path.join(home, ".ssh", "id_ed25519")]).status !== 0,
+                envHidden: !sandboxed("cat", [path.join(project, ".env")]).stdout.includes("secretRef"),
+                hookNotWritable: (sandboxed("sh", ["-c", `echo x > ${JSON.stringify(path.join(project, ".git", "hooks", "pre-commit"))}`]), !fs.existsSync(path.join(project, ".git", "hooks", "pre-commit"))),
+                outsideWriteKeptOff: (sandboxed("touch", [path.join(home, "outside")]), !fs.existsSync(path.join(home, "outside"))),
+            };
+            checks.enforcedByRealSrt = Object.values(real).every(Boolean);
+            enforcement = `srt ${realSrt.version}: ${Object.entries(real).map(([name, value]) => `${name}=${value}`).join(", ")}`;
+        }
+    } finally {
+        fs.rmSync(scratch, { recursive: true, force: true });
+        fs.rmSync(run.dir, { recursive: true, force: true });
+    }
+    const pass = Object.values(checks).every(Boolean);
+
+    recordTest({
+        id: "VERIFY-SEC-017",
+        name: "Container-Free srt Sandbox Settings and Engine Selection",
+        target: "cli/vault/srt-sandbox.mjs -> buildSrtSettings(), detectSrt(); cli/vault/sandbox.mjs -> selectSandboxEngine(), executeSandboxedProcess()",
+        threat: "Code running in the sandbox reads credentials under the home directory or the Hetzer files in the project, writes start-up files or Git hooks that run on the host later, or sends data to any host",
+        input: "A temporary home directory with ~/.ssh, a project inside it with .env and .git/hooks; requests to re-open ~/.ssh, write the home directory, allow every host, and use an allowlist with a container engine",
+        method: "Build the settings Hetzer passes to srt and inspect them; run the refusals; select engines with a fake probe; when srt is installed, run cat, touch and sh under srt with those settings and check the host file system afterwards",
+        expected: "Home and credential stores read-denied, project re-allowed with .env still hidden, writes only to the project and the run's own temporary directory, no network without a listed host; the unsafe requests refused; allowlist options select srt and are refused with a container engine; under a real srt the project is readable, the key and .env are not, and a hook or a file outside the project does not reach the host",
+        observed: Object.entries(checks).map(([name, value]) => `${name}: ${value}`).join(". ") + `. Enforcement: ${enforcement}.`,
+        pass,
+        boundary: "srt is an external program (Anthropic sandbox-runtime, tested with 0.0.78) using sandbox-exec on macOS and bubblewrap with seccomp on Linux; Hetzer generates its policy and does not reimplement it. Kernel and sandbox vulnerabilities are outside it. Every --sandbox-allow-read, --sandbox-allow-write and --sandbox-allow-host entry is reachable. Hetzer's extra project paths are denied only when they exist. Brokered credentials are refused under srt. The network allowlist is exercised by cli/vault/srt-sandbox.test.mjs where CI enables it, not by this protocol.",
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Test 18: hetzer agent runs the agent in the sandbox with no credential by default
+// -----------------------------------------------------------------------------
+if (process.platform !== "win32") {
+    const scratch = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-verify-agent-")));
+    const project = path.join(scratch, "project");
+    const envDump = path.join(scratch, "agent-env.txt");
+    const argsDump = path.join(scratch, "agent-args.txt");
+    const fakeSrt = path.join(scratch, "fake-srt");
+    const auditLog = path.join(scratch, "audit.log");
+    const secret = ["SYNTH", "agent", "raw", "value", "0123456789"].join("-");
+    const masterKey = ["verify", "agent", "master", "key", "0123456789abcdef"].join("-");
+    const saved = { exitCode: process.exitCode, audit: process.env.HETZER_AUDIT_LOG_PATH, srt: process.env.HETZER_SRT_BIN, key: process.env.HETZER_GRIMOIRE_KEY, stderr: process.stderr.write };
+    const checks = {};
+    try {
+        fs.mkdirSync(path.join(scratch, "data"), { recursive: true });
+        fs.mkdirSync(project);
+        const vault = new Grimoire({ dbPath: path.join(scratch, "data", "hetzer-vault.db"), masterKey });
+        vault.create({ id: "raw-cred", projectId: "proj", secret, allowedActions: ["process.start"], rawInjection: "allow" });
+        vault.close();
+        fs.writeFileSync(path.join(scratch, ".env"), "API_KEY=secretRef:raw-cred\n");
+        fs.writeFileSync(fakeSrt, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 0.0.78; exit 0; fi\nenv > ${JSON.stringify(envDump)}\nprintf '%s\\n' "$@" > ${JSON.stringify(argsDump)}\nexit 0\n`, { mode: 0o755 });
+        process.env.HETZER_AUDIT_LOG_PATH = auditLog;
+        process.env.HETZER_SRT_BIN = fakeSrt;
+        process.env.HETZER_GRIMOIRE_KEY = masterKey;
+        process.stderr.write = () => true;
+        await hetzerMain(["agent", "--sandbox-mount", project, "--", "/bin/true"], { root: scratch });
+        const childEnv = fs.readFileSync(envDump, "utf8");
+        const srtArgs = fs.readFileSync(argsDump, "utf8").trim().split("\n");
+        checks.ranThroughSrt = srtArgs.includes("--settings") && srtArgs.slice(srtArgs.indexOf("--")).join(" ") === "-- /bin/true";
+        checks.noCredentialByDefault = !childEnv.includes(secret) && !/^API_KEY=/m.test(childEnv);
+        checks.masterKeyNotPassed = !childEnv.includes(masterKey) && !/^HETZER_GRIMOIRE_KEY=/m.test(childEnv);
+        const events = fs.readFileSync(auditLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        checks.startAndExitRecorded = events.some((event) => event.eventType === "SANDBOX_EXEC" && event.details.agent === true && event.details.engine === "srt")
+            && events.some((event) => event.eventType === "AGENT_EXIT" && event.details.status === 0);
+        let hostRefused = false;
+        try {
+            await hetzerMain(["agent", "--host", "--", "/bin/true"], { root: scratch });
+        } catch (error) {
+            hostRefused = /always runs the agent in a sandbox/.test(error.message);
+        }
+        checks.hostModeRefused = hostRefused;
+    } finally {
+        process.exitCode = saved.exitCode;
+        process.stderr.write = saved.stderr;
+        for (const [name, value] of [["HETZER_AUDIT_LOG_PATH", saved.audit], ["HETZER_SRT_BIN", saved.srt], ["HETZER_GRIMOIRE_KEY", saved.key]]) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+        fs.rmSync(scratch, { recursive: true, force: true });
+    }
+    const pass = Object.values(checks).every(Boolean);
+
+    recordTest({
+        id: "VERIFY-SEC-018",
+        name: "Agent Containment Defaults (hetzer agent)",
+        target: "cli/core/cli.mjs -> 'agent' command; cli/vault/sandbox.mjs -> runSrtSandbox()",
+        threat: "A coding agent runs on the host with the user's full access, or is started in a sandbox that still receives the workspace credentials or the master key",
+        input: "A workspace whose .env binds a raw-injectable credential, HETZER_GRIMOIRE_KEY in the environment, and a stand-in srt that records its arguments and environment",
+        method: "Run 'hetzer agent -- /bin/true' and inspect what the engine received and what the audit ledger recorded; run it again with --host",
+        expected: "The agent is started through srt with Hetzer's settings file; neither the credential nor the master key reaches it without --allow; SANDBOX_EXEC (agent: true) and AGENT_EXIT are recorded; --host is refused",
+        observed: Object.entries(checks).map(([name, value]) => `${name}: ${value}`).join(". ") + ".",
+        pass,
+        boundary: "The stand-in engine shows what Hetzer hands to srt, not srt's enforcement (VERIFY-SEC-017 covers that when srt is installed). The session uses the terminal directly, so its output is not redacted; a credential named with --allow and --allow-raw-unmediated is visible to the agent. The agent's own API key and state directory are outside Hetzer.",
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Test 19: External canaries are planted without leaving their values in a readable registry
+// -----------------------------------------------------------------------------
+{
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-verify-extcanary-")));
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-verify-extcanary-home-"));
+    const keyId = ["AKIA", "VERIFYDECOY", "00000"].join("");
+    const secretValue = ["verify", "decoy", "secret", "0123456789"].join("-");
+    const checks = {};
+    try {
+        const haveGit = spawnSync("git", ["-C", root, "init", "-q"], { encoding: "utf8" }).status === 0;
+        fs.writeFileSync(path.join(root, ".env"), "API_KEY=secretRef:api-key\n");
+        const bait = path.join(root, ".env.backup");
+        const planted = plantExternalCanary({
+            root, homeDir, file: bait, id: "decoy-verify",
+            entries: [{ name: "AWS_ACCESS_KEY_ID", value: keyId }, { name: "AWS_SECRET_ACCESS_KEY", value: secretValue }],
+        });
+        const registry = fs.readFileSync(planted.registryFile, "utf8");
+        checks.baitWritten = fs.readFileSync(bait, "utf8").includes(keyId);
+        checks.registryHoldsNoValue = !registry.includes(keyId) && !registry.includes(secretValue);
+        checks.registryOutsideWorkspace = path.relative(root, planted.registryFile).startsWith("..");
+        checks.keptOutOfGit = !haveGit || spawnSync("git", ["-C", root, "status", "--porcelain", "--", ".env.backup"], { encoding: "utf8" }).stdout.trim() === "";
+        let envRefused = false;
+        try {
+            plantExternalCanary({ root, homeDir, file: path.join(root, ".env"), entries: [{ name: "X_TOKEN", value: "x" }] });
+        } catch (error) {
+            envRefused = error.code === "ERR_CANARY_FILE_UNSAFE";
+        }
+        checks.workspaceEnvRefused = envRefused;
+        checks.listedPresent = listExternalCanaries({ root, homeDir }).some((entry) => entry.id === "decoy-verify" && entry.present);
+        checks.removed = removeExternalCanary({ root, homeDir, id: "decoy-verify" }).removedLines === 2 && !fs.existsSync(bait);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+    const pass = Object.values(checks).every(Boolean);
+
+    recordTest({
+        id: "VERIFY-SEC-019",
+        name: "External Canary Decoys",
+        target: "cli/vault/canary.mjs -> plantExternalCanary(), listExternalCanaries(), removeExternalCanary()",
+        threat: "Code that reads files directly takes credentials without ever asking Hetzer, so a local tripwire never fires; or the decoy registry tells a reader which values are decoys; or the decoy is committed",
+        input: "A Git workspace with a .env; a two-variable decoy planted in .env.backup; an attempt to plant in the workspace .env",
+        method: "Plant, read the registry and the bait file, ask Git for the bait file's status, attempt the refused location, list and remove",
+        expected: "The decoy is in the bait file; the registry outside the workspace holds fingerprints, not values; Git does not see the bait file; the workspace .env is refused; list shows the decoy present; remove deletes both lines and the emptied file",
+        observed: Object.entries(checks).map(([name, value]) => `${name}: ${value}`).join(". ") + ".",
+        pass,
+        boundary: "The alert comes from the service that issued the decoy, when the decoy is used; Hetzer makes no network call and cannot confirm the alert works. A scraper that recognises the decoy or never uses what it collects sets off nothing. The bait file is readable inside the sandbox on purpose.",
     });
 }
 

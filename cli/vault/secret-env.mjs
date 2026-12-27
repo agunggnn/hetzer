@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { parseEnv } from "../core/env.mjs";
 import { generateCanaryToken, isCanaryCredential, triggerCanaryAlert } from "./canary.mjs";
-import { Grimoire, grantIntegrityError, resolveMasterKey, resolveVaultPath } from "./hetzer-vault.mjs";
+import { Grimoire, grantIntegrityError, hostBindingError, resolveMasterKey, resolveVaultPath } from "./hetzer-vault.mjs";
 
 const STRICT_BASE_ENV_NAMES = new Set([
     "APPDATA", "COLORTERM", "COMSPEC", "HOME", "LANG", "LC_ALL", "LC_CTYPE",
@@ -54,7 +54,7 @@ export function resolveSecretEnvironment({
 
     const masterKey = resolveMasterKey({ root, envValues: values, baseEnv });
     if (!masterKey || String(masterKey).startsWith("secretRef:")) {
-        throw new Error("HETZER_GRIMOIRE_KEY must be supplied at runtime (or isolated in ~/.hetzer/grimoire.key) to resolve secretRef bindings.");
+        throw new Error("A master key must be available to resolve secretRef bindings: HETZER_GRIMOIRE_KEY at runtime, or the key file written by 'hetzer init' (~/.hetzer/keys/<HETZER_INSTANCE_ID>.key).");
     }
     const envVault = resolveVaultPath(root, vaultPath);
     const vault = new Grimoire({
@@ -72,6 +72,8 @@ export function resolveSecretEnvironment({
             if (!credential) throw new Error(`Credential '${id}' referenced by ${name} was not found.`);
             const integrityError = grantIntegrityError(credential);
             if (integrityError) throw integrityError;
+            const hostError = hostBindingError(credential);
+            if (hostError) throw hostError;
             const value = vault.resolveRef(reference, { targetId: credential.projectId, action });
             if (value === null) throw new Error(`Credential '${id}' is not allowed for ${action}.`);
             resolved[name] = value;

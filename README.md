@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/agunggnn/hetzer/packages"><img src="https://img.shields.io/badge/GitHub%20Packages-%40agunggnn%2Fhetzer-blue?style=flat-square&logo=github" alt="GitHub Packages" /></a>
-  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg?style=flat-square" alt="Node.js version" /></a>
+  <a href="https://www.npmjs.com/package/hetzer"><img src="https://img.shields.io/npm/v/hetzer?style=flat-square&logo=npm" alt="npm version" /></a>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D22.13.0-brightgreen.svg?style=flat-square" alt="Node.js version" /></a>
   <a href="package.json"><img src="https://img.shields.io/badge/dependencies-0%20(pure%20Node%20stdlib)-success.svg?style=flat-square" alt="Zero External Dependencies" /></a>
   <a href="SECURITY.md"><img src="https://img.shields.io/badge/security-AES--256--GCM%20Vault-orange.svg?style=flat-square" alt="AES-256-GCM Vault" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square" alt="License" /></a>
@@ -23,23 +23,29 @@
 
 Hetzer runs instantly on any machine with Node.js installed without requiring global installation:
 
+Run these in your project folder:
+
 ```bash
-# 🔥 The 1-Command Speedrun for Vibe Coders: Arms skills, git hook, and vaults .env in 1.5s
+# 1. Create the encrypted vault. The master key goes to ~/.hetzer/keys/, outside the project,
+#    and .env, the vault and .hetzer/ are added to .gitignore.
+npx hetzer init
+
+# 2. Add agent guidance to this project, install the Git hooks, and move plaintext keys
+#    from .env into the vault (.env keeps secretRef:<id> references).
 npx hetzer protect
 
-# Or perform individual actions:
-# 1. Install credential-safety guidance for supported AI agents
-npx hetzer skill install
-
-# 2. Install Dual Git Guards (blocks staged tokens/.env via pre-commit, raw secrets in commit-msg)
-npx hetzer hook install
-
-# 3. Store credentials & API keys into encrypted Grimoire Vault (AES-256-GCM)
+# 3. Store another credential at a masked prompt.
 npx hetzer creds set openai-api-key
 ```
 
+`protect` changes only files in the project. To also add Hetzer to agent apps installed on your machine (Claude Desktop, Cline, Hermes, Antigravity), run `npx hetzer skill install`. To install only the Git hooks, run `npx hetzer hook install`.
+
 ### Permanent Installation Options:
 
+- **Via npm (recommended)**:
+  ```bash
+  npm install -g hetzer
+  ```
 - **One-Line Script (Linux & macOS)**:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/agunggnn/hetzer/main/install.sh | bash
@@ -48,7 +54,7 @@ npx hetzer creds set openai-api-key
   ```powershell
   irm https://raw.githubusercontent.com/agunggnn/hetzer/main/install.ps1 | iex
   ```
-- **Via GitHub Packages (Direct from this repo)**:
+- **Via GitHub Packages (mirror, scoped name)**: needs an npm login to GitHub Packages with a token that has `read:packages`:
   ```bash
   npm install -g @agunggnn/hetzer --registry=https://npm.pkg.github.com
   ```
@@ -60,8 +66,9 @@ npx hetzer creds set openai-api-key
 > [!TIP]
 > **Upgrade**: Hetzer is upgraded through npm. `hetzer upgrade` and `hetzer check-update` only print this command:
 > ```bash
-> npm install -g @agunggnn/hetzer
+> npm install -g hetzer@latest
 > ```
+> npmjs releases come from the release workflow through npm trusted publishing (no npm token is stored in this repository), become public only after a maintainer approves them with 2FA, and carry npm provenance that links each version to the commit and workflow run that built it. To check installed versions, run `npm audit signatures` in a project that depends on `hetzer`. Provenance shows where a package was built; it is not a review of its code.
 > Coming from 0.5.x? Read [docs/upgrade-0.6.md](docs/upgrade-0.6.md) first: 0.6.0 migrates the vault file and removes commands.
 
 ---
@@ -83,14 +90,13 @@ For structured navigation and deep architectural insights, explore the dedicated
 | 🔄 **[HTTP Credential Broker (`docs/http-credential-broker.md`)](docs/http-credential-broker.md)** | Loopback proxy injecting upstream credentials via short-lived capabilities without exposing long-lived secrets to child environments. |
 | 🛡️ **[Security Boundary & Isolation Roadmap (`docs/hetzer-vs-strongdm-analysis.md`)](docs/hetzer-vs-strongdm-analysis.md)** | Engineering analysis of implemented controls, architectural boundaries, and isolation roadmap. |
 | ☣️ **[Agent Threat Model & Sandbox Case Study (`docs/agent-sandbox-threat-model.md`)](docs/agent-sandbox-threat-model.md)** | Incident analysis of un-sandboxed agent session hijacking (*Pass-the-Cookie*), why antivirus fails, and the Sandbox-Credential Paradox. |
-| 🛡️ **[Jagdpanzer Multi-Container Fleet Ops](https://github.com/agunggnn/jagdpanzer)** | Multi-container stack orchestration, persistent cognitive memory (Cognee), and automated agent networks. |
 
 ## 📦 Node.js SDK (apiVersion 1)
 
 Hetzer now exposes a metadata-first SDK for local Node.js applications and trusted deployment tooling:
 
 ```js
-import { createHetzer } from "@agunggnn/hetzer/sdk";
+import { createHetzer } from "hetzer/sdk";
 
 const hetzer = createHetzer({ root: process.cwd() });
 const credentials = hetzer.credentials.list();
@@ -108,7 +114,7 @@ hetzer.close();
 
 The SDK currently exposes credential metadata, metadata-only authorization checks, and strict scoped execution. It does not return decrypted values, replace application authentication, or provide a browser-side vault. Applications should keep references such as `secretRef:service-api-key` in configuration and run from a trusted local/CI process with an explicit allowlist.
 
-`apiVersion` is the number `1` (earlier builds reported the string `experimental-1`). Version 1 is the member list in [`docs/sdk-contract.md`](docs/sdk-contract.md), which a test keeps fixed; it has no way to resolve, reveal or lease a credential value, and lease interfaces are not part of it. The package exports only `@agunggnn/hetzer/sdk`, but code running as the same user can still import the vault module or read the vault file directly, so the SDK is not a boundary against untrusted code in the same process; run untrusted agents out of process in the sandbox. The CLI remains the supported human interface.
+`apiVersion` is the number `1` (earlier builds reported the string `experimental-1`). Version 1 is the member list in [`docs/sdk-contract.md`](docs/sdk-contract.md), which a test keeps fixed; it has no way to resolve, reveal or lease a credential value, and lease interfaces are not part of it. The package exports only `hetzer/sdk` (`@agunggnn/hetzer/sdk` when installed from GitHub Packages), but code running as the same user can still import the vault module or read the vault file directly, so the SDK is not a boundary against untrusted code in the same process; run untrusted agents out of process in the sandbox. The CLI remains the supported human interface.
 
 ---
 
@@ -121,9 +127,9 @@ With Hetzer, you get:
 2. **Grimoire Vault (AES-256-GCM)**: SQLite-backed encrypted credential storage. Configuration can use `secretRef:<id>` in place of plaintext values.
 3. **Agent integrations & MCP Virtual Proxy**: Installs guidance and MCP configuration for Hermes Agent, Google Antigravity, OpenCode, CommandCode, Cursor, Claude, Cline, Codex, and Gemini. Virtual proxy resolves `secretRef:<id>` in tool arguments and sanitizes outgoing responses.
 4. **Dual Git Guards (`pre-commit` & `commit-msg`)**: Inspects staged filenames, diff additions before commit, and validates commit messages against raw credentials.
-5. **Canary Honey-Tokens & Active Stream Tripwires**: Deploys decoy canary tokens (`HETZER_CANARY_TOKEN`, `canary-*`). Guarded resolution aborts with exit code 43. Guarded subprocesses (`hetzer exec --canary`) terminate child processes if canary tokens leak into stdout/stderr.
+5. **Canary Honey-Tokens & Active Stream Tripwires**: Deploys decoy canary tokens (`HETZER_CANARY_TOKEN`, `canary-*`). Guarded resolution aborts with exit code 43. Guarded subprocesses (`hetzer exec --canary`) terminate child processes if canary tokens leak into stdout/stderr. `hetzer canary plant` plants a decoy issued by an outside alerting service (for example canarytokens.org), so a scraper that never asks Hetzer still sets off an alert when it uses what it took.
 6. **HTTP Credential Broker**: Loopback proxy (`127.0.0.1`) injecting upstream credentials via ephemeral capabilities without exposing raw secrets to child environments.
-7. **Ephemeral Container Sandbox (`hetzer exec --sandbox`) & Fleet Separation**: Runs agent commands in transient containers (`--cap-drop=ALL`, `--pids-limit=100`, project-only mount with Hetzer-owned paths hidden), cleanly delegating multi-container cluster ops to [Jagdpanzer](https://github.com/agunggnn/jagdpanzer).
+7. **Sandbox (`hetzer exec --sandbox`, `hetzer agent`)**: Runs a command, or a whole coding agent, with only the project visible. Engines: Docker or Podman containers (`--cap-drop=ALL`, `--pids-limit=100`, project-only mount with Hetzer-owned paths hidden), or `srt` ([Anthropic sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime), installed separately) with no container: the home directory and Hetzer files unreadable, writes only in the project, network only to hosts you list. See [docs/agent-sandbox.md](docs/agent-sandbox.md).
 
 All built with **0 external npm dependencies** (100% Node.js standard library: `node:crypto`, `node:sqlite`, `node:fs`, `node:perf_hooks`).
 
@@ -133,11 +139,12 @@ All built with **0 external npm dependencies** (100% Node.js standard library: `
 
 | Control | Covered | Boundary |
 |---|---|---|
-| Vault at rest | AES-256-GCM encryption with a unique random IV and authenticated metadata | A process that can read both the database and master-key file can decrypt entries |
+| Vault at rest | AES-256-GCM encryption with a unique random IV and authenticated metadata; `hetzer init` keeps the master key outside the workspace (`~/.hetzer/keys/`) | A process running as the same OS user can read both the database and the key file and decrypt entries; the sandbox hides both |
+| Sandbox | Project-only view: containers mount only the project; `srt` denies reads of the home directory and Hetzer files, writes outside the project, and network except listed hosts | Not a VM: kernel or engine vulnerabilities, and anything you re-open with `--sandbox-allow-*`, are outside it; container engines allow outbound network unless `--sandbox-network none` |
 | `hetzer exec` | Mediates selected HTTP credentials through reviewed broker policies; raw injection requires an explicit audited opt-out | Raw-opted-out values exist in child memory; transformed output, direct device/file/network writes, and unrelated processes remain outside this path |
 | Scanner | Supported patterns, database URLs, private-key blocks up to 16 KiB, and high-entropy candidates | Pattern matching can produce false positives and false negatives |
 | Git hooks | Staged `.env` filenames, diff additions (`pre-commit`), and commit message text (`commit-msg`) | Hooks can be bypassed via `--no-verify` and do not scan past repository history |
-| Canary tripwires | Guarded resolution, reveal, and subprocess stream outputs (`hetzer exec --canary`) | Detects and aborts guarded paths/leaks; does not detect arbitrary out-of-band disk reads by the same OS user |
+| Canary tripwires | Guarded resolution, reveal, and subprocess stream outputs (`hetzer exec --canary`); external decoys (`hetzer canary plant`) alert through the service that issued them when used | Local tripwires do not detect out-of-band disk reads; an external decoy alerts only when it is used, not when it is read, and only through that service |
 | MCP proxy | Resolves `secretRef:<id>` in tool payloads, enforces canary checks, and sanitizes tool outputs | Covers integrated FastMCP requests; does not intercept external or unmanaged tool calls |
 | Agent skills | Instructions and MCP metadata-only vault tools | Instructions do not enforce access control against the local OS user |
 
@@ -168,7 +175,6 @@ flowchart TB
     subgraph ExecutionPlane["Guarded Execution Environments"]
         SubprocessHost["Guarded Host Process\n(Stream Redactor + Strict Scoping)"]
         ContainerSandbox["Ephemeral Container Sandbox\n(Docker / Podman: --cap-drop=ALL,\nno host AppData mount)"]
-        JagdpanzerFleet["Jagdpanzer Ops Fleet\n(Multi-Container Clusters & Memory)"]
     end
 
     CLI --> GrimoireVault
@@ -185,7 +191,6 @@ flowchart TB
     CLI -->|"hetzer exec --sandbox"| ContainerSandbox
     SubprocessHost -.->|"Ephemeral Tokens"| HTTPBroker
     ContainerSandbox -.->|"Loopback Bridge"| HTTPBroker
-    CLI -.->|"Fleet Ops Delegation"| JagdpanzerFleet
 ```
 
 ---
@@ -238,7 +243,7 @@ Scanner latency varies with input length, candidate count, CPU, Node version, an
 
 ---
 
-## 🏦 Enterprise & Banking Readiness (PCI-DSS, SOC 2, ISO 27001, OJK)
+## 🏦 Using Hetzer in a Regulated Environment
 
 Hetzer can contribute technical evidence to a broader security program, but this repository has not been independently audited or certified against the frameworks below.
 
@@ -269,12 +274,14 @@ Hetzer acts as a client-side **Defense-in-Depth Armor**:
 Install credential-handling guidance across the supported AI coding agents. The installed files consume disk space and the CLI uses memory when invoked.
 
 ```bash
-# Install to all detected agents on your system:
+# Install into this project and into the agent apps installed on your system:
 hetzer skill install
 
 # Or run instantly via npx:
 npx hetzer skill install
 ```
+
+Files outside the project (Hermes, Antigravity's global skill, Claude Desktop and Cline settings) are written only when that app's directory already exists. `hetzer protect` installs the project files only.
 
 ### Supported Platforms:
 - **Hermes Agent**: Installed to `~/.hermes/skills/hetzer/SKILL.md` (`globalOnly: true`) and hooked into `~/.hermes/config.yaml`.
@@ -369,10 +376,13 @@ All Hetzer commands are executed via the `hetzer` CLI:
 | `hetzer creds request <id>` | Creates a short-lived metadata-only request an agent can hand off to a human |
 | `hetzer creds approve <request-id>` | Human-only masked approval that stores the requested credential without returning its value |
 | `hetzer creds status <request-id>` | Reports only `pending`, `approved`, or `expired` |
-| `hetzer creds isolate-key` | Moves master key outside workspace to `~/.hetzer/grimoire.key` (mode 0600) |
+| `hetzer creds isolate-key` | Moves a master key from the workspace `.env` (builds before 0.7.0) to `~/.hetzer/keys/<instance-id>.key` (mode 0600) |
 | `hetzer canary [setup]` | Deploys decoy canary honey-tokens to catch prompt injection & scraping |
+| `hetzer canary plant <file> --var NAME` | Plants a decoy from an outside alerting service in an untracked bait file; `canary list` and `canary remove <id>` manage them |
 | `hetzer audit [verify [--require-mac]\|tail [n]\|rotate --yes]` | Verifies the SHA-256 hash-chain (and MACs), inspects the tamper-evident audit ledger, or archives it and starts a new one |
 | `hetzer exec [--allow <ids>] [--policy <file>] [--sandbox [image]] [--sandbox-mount <dir>] [--host] [--strict] [--canary] [--timeout <t>] -- <c>` | Runs with broker-mediated credentials, transient container sandbox, stream redaction, and canary tripwire |
+| `hetzer exec --sandbox-engine srt [--sandbox-allow-host <host>] -- <c>` | Runs the command under `srt` with no container: home unreadable, writes only in the project, network only to listed hosts |
+| `hetzer agent [--sandbox-allow-host <host>] [--sandbox-allow-read <dir>] [--sandbox-allow-write <dir>] -- <agent>` | Runs a whole coding agent inside the sandbox (`srt` by default) with no credentials unless `--allow` names them |
 | `hetzer broker --policy <file> -- <c>` | Runs an HTTP client using short-lived capability instead of real credentials |
 | `hetzer protect` | Arms workspace with credential-safety guidance, Git pre-commit hook, and .env protection |
 | `hetzer sniffer [scan\|redact]` | Scans or redacts supported credential candidates from input text |
@@ -384,18 +394,18 @@ All Hetzer commands are executed via the `hetzer` CLI:
 | `hetzer version` | Displays the installed Hetzer version |
 | `hetzer check-update` | Deprecated and removed: prints the npm command that upgrades Hetzer and exits with code 1 |
 | `hetzer upgrade` | Deprecated and removed: prints the npm command that upgrades Hetzer and exits with code 1 |
-| `hetzer publish` | Deprecated and removed: prints a pointer to the release scripts and exits with code 1 |
-| `hetzer up [srv\|all] [--wait]` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer down [-v]` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer status` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer logs [service]` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer tui` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer update [module]` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer modules` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer install <module>` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer remove <module>` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer module create <id>` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
-| `hetzer validate [module]` | Deprecated and removed: prints a pointer to Jagdpanzer and exits with code 1 |
+| `hetzer publish` | Deprecated and removed: prints a pointer to the release workflow and exits with code 1 |
+| `hetzer up [srv\|all] [--wait]` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer down [-v]` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer status` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer logs [service]` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer tui` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer update [module]` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer modules` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer install <module>` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer remove <module>` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer module create <id>` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
+| `hetzer validate [module]` | Deprecated and removed in 0.6.0: prints a removal notice and exits with code 1 |
 
 ---
 
@@ -434,7 +444,7 @@ Grimoire Vault can store arbitrary values up to its configured size limit. Autom
 - **Other OS accounts**: POSIX mode `0600` restricts ordinary cross-account access. Administrators, the same account, backups, and platform-specific ACL behavior remain in scope.
 
 ### 5. How do I achieve maximum security on production servers?
-If you prefer not to store `HETZER_GRIMOIRE_KEY` on disk, omit it from `.env` and provide it strictly via the in-memory terminal environment:
+`hetzer init` writes the master key to `~/.hetzer/keys/<instance-id>.key`, outside the workspace. If you prefer not to store `HETZER_GRIMOIRE_KEY` on disk at all, provide it strictly via the in-memory terminal environment:
 ```bash
 export HETZER_GRIMOIRE_KEY="your-private-master-key"
 ```
@@ -463,7 +473,7 @@ Hetzer stands on the shoulders of giants. We express our deepest gratitude and r
 - 🔍 **[TruffleHog](https://github.com/trufflesecurity/trufflehog)** (*Truffle Security*) & **[Gitleaks](https://github.com/gitleaks/gitleaks)** (*Zachary Rice*): High-speed regex and Shannon entropy scanners that defined modern Git credential leakage prevention.
 - 🌐 **[Model Context Protocol (MCP)](https://github.com/modelcontextprotocol)** (*Anthropic*): The open standard that enables autonomous AI clients to seamlessly and safely consume local tools and defense boundaries.
 - 🚦 **[9Router](https://github.com/decolua/9router)** (*Decolua*): High-performance multi-provider local AI model router, fallback balancer, and reverse proxy.
-- 🧠 **[Cognee](https://github.com/topoteretes/cognee)** (*Topoteretes*): Advanced tri-layer relational, vector, and knowledge graph persistent memory engine for autonomous agents (integrated in [Jagdpanzer](https://github.com/agunggnn/jagdpanzer)).
+- 🧠 **[Cognee](https://github.com/topoteretes/cognee)** (*Topoteretes*): Advanced tri-layer relational, vector, and knowledge graph persistent memory engine for autonomous agents.
 - 🛡️ **[LLM-Guard](https://github.com/protectai/llm-guard)** (*Protect AI*): Pioneered real-time LLM input/output scanning and token redaction before context transmission.
 - 🤖 **Autonomous AI Agent Ecosystems**:
   - **[Hermes Agent](https://github.com/NousResearch/Hermes-Function-Calling)** (*NousResearch*)

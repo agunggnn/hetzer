@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseEnv } from "../core/env.mjs";
-import { Grimoire, resolveVaultPath } from "./hetzer-vault.mjs";
+import { Grimoire, resolveMasterKey, resolveVaultPath } from "./hetzer-vault.mjs";
 
 const BINDINGS = {
     NINE_ROUTER_JWT_SECRET: ["nine-router-jwt-secret", "nine-router", "jwt_secret"],
@@ -13,6 +13,15 @@ const BINDINGS = {
     NINE_ROUTER_API_KEY_SECRET: ["nine-router-api-key-secret", "nine-router", "api_key_secret"],
     NINE_ROUTER_MACHINE_ID_SALT: ["nine-router-machine-id-salt", "nine-router", "machine_id_salt"],
 };
+
+/** Names (never values) of .env entries that the migration would move into the vault. */
+export function listPlaintextCredentialNames(values) {
+    return Object.entries(values).filter(([name, value]) => {
+        if (!value || typeof value !== "string") return false;
+        if (value.startsWith("secretRef:") || value.startsWith("replace-") || name === "HETZER_GRIMOIRE_KEY") return false;
+        return Boolean(BINDINGS[name]) || /(?:_KEY|_SECRET|_TOKEN|_PASSWORD|_AUTH)$/i.test(name) || name === "NODE_AUTH_TOKEN";
+    }).map(([name]) => name);
+}
 
 function replaceValue(text, name, value) {
     const line = `${name}=${value}`;
@@ -24,7 +33,7 @@ export function autoIngestPlaintextEnv({ root, envFile, masterKey }) {
     if (!fs.existsSync(envFile)) return [];
     let text = fs.readFileSync(envFile, "utf8");
     const values = parseEnv(text);
-    const resolvedMasterKey = masterKey || process.env.HETZER_GRIMOIRE_KEY || values.HETZER_GRIMOIRE_KEY || "";
+    const resolvedMasterKey = masterKey || resolveMasterKey({ envValues: values });
     if (!resolvedMasterKey || String(resolvedMasterKey).startsWith("secretRef:")) {
         return [];
     }
@@ -202,7 +211,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         const migrated = migrateEnvCredentials({
             root,
             envFile,
-            masterKey: process.env.HETZER_GRIMOIRE_KEY || values.HETZER_GRIMOIRE_KEY || "",
+            masterKey: resolveMasterKey({ envValues: values }),
             authorizationRef: option("--authorization-ref"),
         });
         process.stdout.write(`Secured ${migrated.length} environment credential(s) as secretRef bindings.\n`);

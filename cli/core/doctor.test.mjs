@@ -28,8 +28,12 @@ test("getOperatingSystemInfo detects current platform and architecture", () => {
 test("checkNodeRuntime validates current Node.js runtime", () => {
     const check = checkNodeRuntime();
     assert.equal(check.ok, true);
-    assert.ok(check.major >= 20);
+    assert.ok(check.major >= 22);
     assert.match(check.version, /^v\d+/);
+
+    const tooOld = checkNodeRuntime("v22.12.0");
+    assert.equal(tooOld.ok, false);
+    assert.match(tooOld.message, /Requires Node\.js \^22\.13\.0/);
 });
 
 test("checkDockerCli handles success and missing command", () => {
@@ -66,6 +70,40 @@ test("checkDockerDaemon handles stopped docker daemon", () => {
     assert.equal(check.ok, false);
     assert.equal(check.isNotRunning, true);
     assert.match(check.guide, /systemctl start docker/);
+});
+
+test("checkDockerDaemon reads a missing socket as a stopped daemon, not a permission problem", () => {
+    const missingSocketExec = () => ({
+        status: 1,
+        stderr: "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory",
+    });
+    const linuxOs = { platform: "linux", arch: "x64", name: "Ubuntu 24.04 LTS", isUbuntu: true };
+    const check = checkDockerDaemon(missingSocketExec, linuxOs);
+    assert.equal(check.isPermissionDenied, false);
+    assert.equal(check.isNotRunning, true);
+    assert.match(check.guide, /systemctl start docker/);
+    assert.doesNotMatch(check.guide, /usermod/);
+});
+
+test("runDoctor reports one sandbox-engine issue, not one per Docker part, and skips Compose without a Compose file", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-noengine-"));
+    let output = "";
+    try {
+        const exec = (cmd, args) => {
+            if (cmd === "docker" && args.includes("--version")) return { status: 0, stdout: "Docker version 29.0.0\n" };
+            return { status: 1, stdout: "", stderr: "dial unix /var/run/docker.sock: connect: no such file or directory" };
+        };
+        const result = runDoctor({ root: tempRoot, defaultHome: "", exec, out: { write: (chunk) => { output += chunk; } } });
+        const dockerIssues = result.issues.filter((issue) => /Docker|sandbox/i.test(issue.title));
+        assert.equal(dockerIssues.length, 1);
+        assert.match(dockerIssues[0].title, /No sandbox engine/);
+        assert.match(dockerIssues[0].detail, /work without one/);
+        if (process.platform !== "win32") assert.match(dockerIssues[0].solution, /sandbox-runtime/);
+        assert.doesNotMatch(output, /Docker Compose/);
+        assert.match(output, /Docker Engine {5}: Not running \[FAIL\]/);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
 });
 
 test("checkDockerCompose handles missing compose v2 plugin on Linux", () => {
@@ -113,6 +151,57 @@ test("runDoctor formats report and returns health status", () => {
     assert.match(output, /Global User Home/);
 
     fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+test("runDoctor treats Docker as optional when the srt sandbox engine is installed", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-srt-"));
+    let output = "";
+    try {
+        const exec = (cmd) => (cmd === "srt" ? { status: 0, stdout: "0.0.78\n" } : { status: 1, stdout: "", stderr: "not found" });
+        const result = runDoctor({ root: tempRoot, defaultHome: "", exec, out: { write: (chunk) => { output += chunk; } } });
+        assert.match(output, process.platform === "win32" ? /Docker CLI {8}: Not detected \[FAIL\]/ : /Docker CLI {8}: Not detected \[INFO\]/);
+        if (process.platform === "win32") {
+            // Hetzer does not run srt on Windows, so a missing Docker stays a reported issue there, pointing at Docker.
+            assert.match(output, /Sandbox \(srt\) {5}: Not supported on this platform/);
+            const sandboxIssue = result.issues.find((issue) => /No sandbox engine/.test(issue.title));
+            assert.ok(sandboxIssue, "Windows without Docker reports the missing sandbox engine");
+            assert.match(sandboxIssue.solution, /Docker Desktop/);
+            assert.doesNotMatch(sandboxIssue.solution, /sandbox-runtime/);
+        } else {
+            assert.match(output, /Sandbox \(srt\) {5}: 0\.0\.78 \[OK\]/);
+            assert.equal(result.issues.some((issue) => /Docker|sandbox engine/i.test(issue.title)), false);
+        }
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor warns when the master key is stored in the workspace .env", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-key-"));
+    const exec = (cmd, args) => {
+        if (args.includes("--version")) return { status: 0, stdout: "Docker version 27.1.1\n" };
+        if (args.includes("info")) return { status: 0, stdout: '"27.1.1"\n' };
+        if (args.includes("compose")) return { status: 0, stdout: "Docker Compose version v2.29.1\n" };
+        return { status: 0 };
+    };
+    const run = () => {
+        let output = "";
+        const result = runDoctor({ root: tempRoot, defaultHome: "", exec, out: { write: (chunk) => { output += chunk; } } });
+        return { result, output };
+    };
+    try {
+        fs.writeFileSync(path.join(tempRoot, ".env"), `HETZER_GRIMOIRE_KEY=${["doctor", "key", "value"].join("-")}\n`);
+        const inWorkspace = run();
+        assert.match(inWorkspace.output, /Master Key {8}: Stored in the workspace \.env, next to the vault \[WARN\]/);
+        assert.ok(inWorkspace.result.issues.some((issue) => issue.title === "Master Key Stored in the Workspace"));
+
+        fs.writeFileSync(path.join(tempRoot, ".env"), "HETZER_INSTANCE_ID=0123456789abcdef0123456789abcdef\nHETZER_GRIMOIRE_KEY=\n");
+        const isolated = run();
+        assert.match(isolated.output, /Master Key {8}: Not stored in the workspace \[OK\]/);
+        assert.equal(isolated.result.issues.some((issue) => issue.title === "Master Key Stored in the Workspace"), false);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
 });
 
 test("runDoctor validates a Compose file only when the project has one", () => {

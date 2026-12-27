@@ -5,6 +5,8 @@ import path from "node:path";
 
 import { auditAgentContext } from "../skills/audit.mjs";
 import { scanText } from "../vault/sniffer.mjs";
+import { detectSrt, SRT_PACKAGE, SRT_TESTED_VERSION } from "../vault/srt-sandbox.mjs";
+import { NODE_ENGINE_RANGE, supportsNodeSqlite } from "./node-version.mjs";
 
 export function getOperatingSystemInfo() {
     const platform = process.platform;
@@ -33,25 +35,16 @@ export function getOperatingSystemInfo() {
     return { platform, arch, name, isUbuntu };
 }
 
-export function checkNodeRuntime() {
-    const version = process.version;
-    const match = version.match(/^v(\d+)\.(\d+)/);
+export function checkNodeRuntime(version = process.version) {
+    const match = String(version).match(/^v?(\d+)\./);
     const major = match ? parseInt(match[1], 10) : 0;
-    const ok = major >= 20;
-    let sqliteSupported = true;
-    try {
-        if (major < 22 && !process.features?.sqlite) {
-            sqliteSupported = false;
-        }
-    } catch {
-        sqliteSupported = false;
-    }
+    const ok = supportsNodeSqlite(version);
     return {
         version,
         major,
         ok,
-        sqliteSupported,
-        message: ok ? `${version} (OK)` : `${version} (Requires Node.js v20+)`,
+        sqliteSupported: ok,
+        message: ok ? `${version} (OK)` : `${version} (Requires Node.js ${NODE_ENGINE_RANGE})`,
     };
 }
 
@@ -83,8 +76,11 @@ export function checkDockerDaemon(exec = spawnSync, osInfo = getOperatingSystemI
         }
         const errText = String(result.stderr || result.stdout || "");
         const errLower = errText.toLowerCase();
-        const isPermissionDenied = errLower.includes("permission denied") || errLower.includes("dial unix /var/run/docker.sock");
-        const isNotRunning = errLower.includes("is the docker daemon running") || errLower.includes("connection refused") || errLower.includes("cannot connect");
+        // "dial unix /var/run/docker.sock" appears in both cases; only "permission denied" means a group problem.
+        // "no such file or directory" on the socket means the daemon is not running (or not installed).
+        const isPermissionDenied = errLower.includes("permission denied");
+        const isNotRunning = !isPermissionDenied && (errLower.includes("is the docker daemon running") || errLower.includes("connection refused")
+            || errLower.includes("cannot connect") || errLower.includes("no such file or directory"));
 
         let guide = "";
         let errorSummary = "";
@@ -341,6 +337,9 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
     const cliCheck = checkDockerCli(exec);
     const daemonCheck = checkDockerDaemon(exec, osInfo);
     const composeCheck = checkDockerCompose(exec, osInfo);
+    const srtCheck = detectSrt(exec);
+    // Docker is only needed for container sandboxes; the srt engine covers --sandbox without it.
+    const containerOptional = srtCheck.ok;
 
     const isGlobal = Boolean(defaultHome && root === defaultHome);
     const envFile = path.join(root, ".env");
@@ -381,35 +380,45 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
     const nodeTag = nodeCheck.ok ? "[OK]" : "[FAIL]";
     out.write(`  Node.js Runtime   : ${nodeCheck.message} ${nodeTag}\n`);
 
-    // Docker CLI
+    // Docker is optional: it backs container sandboxes, and Compose matters only for a project's own Compose file.
+    const dockerTag = containerOptional ? "[INFO]" : "[FAIL]";
     if (cliCheck.ok) {
         out.write(`  Docker CLI        : ${cliCheck.version} [OK]\n`);
     } else {
-        out.write(`  Docker CLI        : Not detected [FAIL]\n`);
+        out.write(`  Docker CLI        : Not detected ${dockerTag}\n`);
     }
 
-    // Docker Engine / Daemon
     if (daemonCheck.ok) {
         out.write(`  Docker Engine     : Running (v${daemonCheck.version}) [OK]\n`);
-    } else {
-        out.write(`  Docker Engine     : FAILED / Cannot connect [FAIL]\n`);
+    } else if (cliCheck.ok) {
+        out.write(`  Docker Engine     : ${daemonCheck.isPermissionDenied ? "Permission denied" : "Not running"} ${dockerTag}\n`);
     }
 
-    // Docker Compose
     if (composeCheck.ok) {
         out.write(`  Docker Compose    : ${composeCheck.version} [OK]\n`);
-    } else {
+    } else if (hasComposeFile) {
         out.write(`  Docker Compose    : Plugin v2 Not Found [FAIL]\n`);
     }
+
+    // Container-free sandbox engine
+    out.write(srtCheck.ok
+        ? `  Sandbox (srt)     : ${srtCheck.version || "installed"}${srtCheck.version && srtCheck.version !== SRT_TESTED_VERSION ? ` (tested with ${SRT_TESTED_VERSION})` : ""} [OK]\n`
+        : (srtCheck.unsupported
+            ? "  Sandbox (srt)     : Not supported on this platform (macOS and Linux only) [INFO]\n"
+            : `  Sandbox (srt)     : Not installed (optional; npm install -g ${SRT_PACKAGE}@${SRT_TESTED_VERSION}) [INFO]\n`));
 
     // Hetzer Root & Instance
     const rootLabel = isGlobal ? `${root} (Global User Home)` : `${root} (Local Workspace)`;
     out.write(`  Hetzer Root       : ${rootLabel}\n`);
 
     // Instance Status
+    const keyInWorkspace = envExists && /^HETZER_GRIMOIRE_KEY=\s*[^\s#]/m.test(fs.readFileSync(envFile, "utf8"));
     if (envExists) {
         out.write(`  Instance Status   : Initialized (.env active) [OK]\n`);
         out.write(`  File Permissions  : ${permCheck.note} ${permCheck.ok ? "[OK]" : "[WARN]"}\n`);
+        out.write(keyInWorkspace
+            ? "  Master Key        : Stored in the workspace .env, next to the vault [WARN]\n"
+            : "  Master Key        : Not stored in the workspace [OK]\n");
         if (composeConfigValid === true) {
             out.write(`  Compose Config    : Configuration valid [OK]\n`);
         } else if (composeConfigValid === false) {
@@ -439,27 +448,26 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
     if (!nodeCheck.ok) {
         issues.push({
             title: "Node.js Version Does Not Meet Requirements",
-            detail: `Current Node version (${nodeCheck.version}) is below minimum requirement of v20.x.`,
-            solution: "Update Node.js to v20 LTS or v22 LTS (https://nodejs.org).",
+            detail: `Current Node version (${nodeCheck.version}) does not load the built-in node:sqlite module without flags (requires ${NODE_ENGINE_RANGE}).`,
+            solution: "Update Node.js to the current v22 LTS or v24 LTS (https://nodejs.org).",
         });
     }
-    if (!cliCheck.ok) {
+    // One issue for a missing sandbox engine, not one per Docker component.
+    if ((!cliCheck.ok || !daemonCheck.ok) && !containerOptional) {
+        const dockerFix = !cliCheck.ok
+            ? (osInfo.platform === "linux"
+                ? "Install Docker:\n    sudo apt-get update && sudo apt-get install -y docker.io"
+                : "Install Docker Desktop from https://www.docker.com/products/docker-desktop")
+            : daemonCheck.guide;
         issues.push({
-            title: "Docker CLI Not Found",
-            detail: cliCheck.error,
-            solution: osInfo.platform === "linux"
-                ? "On Ubuntu run:\n    sudo apt-get update && sudo apt-get install -y docker.io"
-                : "Download and install Docker Desktop from https://www.docker.com/products/docker-desktop",
+            title: "No sandbox engine for 'hetzer exec --sandbox' and 'hetzer agent'",
+            detail: `${!cliCheck.ok ? "Docker is not installed" : daemonCheck.error}. The vault, 'hetzer exec' without --sandbox, 'hetzer protect' and the Git hooks work without one.`,
+            solution: srtCheck.unsupported
+                ? dockerFix
+                : `Install the container-free srt engine:\n    npm install -g ${SRT_PACKAGE}@${SRT_TESTED_VERSION}\nOr use Docker. ${dockerFix}`,
         });
     }
-    if (!daemonCheck.ok) {
-        issues.push({
-            title: daemonCheck.error || "Docker Engine Not Connected",
-            detail: daemonCheck.rawError,
-            solution: daemonCheck.guide,
-        });
-    }
-    if (!composeCheck.ok) {
+    if (!composeCheck.ok && hasComposeFile) {
         issues.push({
             title: "Docker Compose v2 Plugin Not Found",
             detail: composeCheck.error,
@@ -471,6 +479,13 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
             title: "Docker Compose Validation Failed",
             detail: composeConfigError,
             solution: "Check docker-compose.yml syntax or re-run 'hetzer init'.",
+        });
+    }
+    if (keyInWorkspace) {
+        issues.push({
+            title: "Master Key Stored in the Workspace",
+            detail: "The workspace .env holds HETZER_GRIMOIRE_KEY, so anything that can read the workspace can decrypt the vault.",
+            solution: "Move it to ~/.hetzer/keys/ (outside the workspace):\n    hetzer creds isolate-key",
         });
     }
     if (agentContextCheck.issues && agentContextCheck.issues.length > 0) {
