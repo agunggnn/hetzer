@@ -80,6 +80,116 @@ export function detectSrt(exec = spawnSync, env = process.env, platform = proces
     };
 }
 
+// Ubuntu 25.04 and later load this AppArmor profile by default. It attaches to /usr/bin/bwrap and runs every
+// process bubblewrap starts under a stacked `unpriv_bwrap` profile that denies all capabilities, whatever
+// kernel.apparmor_restrict_unprivileged_userns says. srt's seccomp helper is such a process and needs
+// CAP_SYS_ADMIN in a nested user namespace, so every srt run fails there before the command starts.
+export const BWRAP_APPARMOR_PROFILE = "/etc/apparmor.d/bwrap-userns-restrict";
+const SRT_NESTED_USERNS_REFUSED = /nested userns is capability-restricted|apply-seccomp: write \/proc\/self\/(?:setgroups|uid_map|gid_map)/;
+const BWRAP_USERNS_REFUSED = /bwrap: (?:setting up uid map|No permissions to create (?:a )?new namespace|Creating new namespace failed)/i;
+
+const USERNS_SYSCTL = "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0";
+const USERNS_SYSCTL_PERSIST = "echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-srt-userns.conf";
+
+/**
+ * Explains why srt could not start its sandbox, from what srt wrote to stderr. Returns null when the text shows
+ * no start-up failure Hetzer recognises. A failure here happens before the sandboxed command runs: srt does not
+ * fall back to running it unsandboxed.
+ */
+export function explainSrtStartFailure(text, { exists = fs.existsSync } = {}) {
+    const output = String(text || "");
+    if (SRT_NESTED_USERNS_REFUSED.test(output)) {
+        let profile = false;
+        try { profile = exists(BWRAP_APPARMOR_PROFILE); } catch { /* treat as absent */ }
+        if (profile) {
+            return {
+                code: "ERR_SRT_USERNS_RESTRICTED",
+                reason: `The AppArmor profile ${BWRAP_APPARMOR_PROFILE} (loaded by default since Ubuntu 25.04) removes every capability from the processes bubblewrap starts, so srt's seccomp helper cannot set up its nested user namespace. Setting kernel.apparmor_restrict_unprivileged_userns=0 alone does not lift it.`,
+                fix: [
+                    "Unload the profile and allow capability-bearing user namespaces:",
+                    `    sudo apparmor_parser -R ${BWRAP_APPARMOR_PROFILE}`,
+                    `    ${USERNS_SYSCTL}`,
+                    "To keep both after a reboot:",
+                    `    sudo ln -s ${BWRAP_APPARMOR_PROFILE} /etc/apparmor.d/disable/`,
+                    `    ${USERNS_SYSCTL_PERSIST}`,
+                    "This lets unprivileged processes create user namespaces that hold capabilities again, which the profile was added to limit.",
+                    "Or keep the profile and use a container engine: --sandbox-engine docker (or podman).",
+                ].join("\n"),
+            };
+        }
+        return {
+            code: "ERR_SRT_USERNS_RESTRICTED",
+            reason: "This host does not let srt's seccomp helper hold capabilities in a nested user namespace (an AppArmor or other LSM policy, or a container started without CAP_SYS_ADMIN).",
+            fix: [
+                "On Ubuntu 24.04 and later, allow capability-bearing unprivileged user namespaces:",
+                `    ${USERNS_SYSCTL}`,
+                "Inside a container, run srt on the host instead, or use --sandbox-engine docker (or podman).",
+            ].join("\n"),
+        };
+    }
+    if (BWRAP_USERNS_REFUSED.test(output)) {
+        return {
+            code: "ERR_SRT_USERNS_DISABLED",
+            reason: "bubblewrap could not create the user namespace srt runs the command in; unprivileged user namespaces are restricted on this host.",
+            fix: [
+                "On Ubuntu 24.04 and later:",
+                `    ${USERNS_SYSCTL}`,
+                "To keep it after a reboot:",
+                `    ${USERNS_SYSCTL_PERSIST}`,
+                "Or use --sandbox-engine docker (or podman).",
+            ].join("\n"),
+        };
+    }
+    return null;
+}
+
+function firstLines(text, limit = 3) {
+    return String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, limit).join(" | ").slice(0, 400);
+}
+
+/**
+ * Runs `true` through srt with settings built the same way as a real run, to find out whether srt can start a
+ * sandbox on this host. `srt --version` alone does not show it: srt starts, then bubblewrap or its seccomp
+ * helper is refused by the host. Returns `{ ok: true }` or `{ ok: false, code, error, fix }`.
+ */
+export function probeSrt(srt, { exec = spawnSync, env = process.env, timeoutMs = 30000, exists = fs.existsSync } = {}) {
+    if (!srt?.ok) return { ok: false, code: "ERR_SRT_NOT_FOUND", error: srt?.error || "srt is not installed." };
+    let run;
+    try {
+        run = createSrtRunDir();
+        const probeDir = path.join(run.dir, "probe");
+        fs.mkdirSync(probeDir, { mode: 0o700 });
+        writeSrtSettings(run.settingsFile, buildSrtSettings({
+            mountDir: probeDir,
+            hetzerHome: env.HETZER_HOME ? path.resolve(env.HETZER_HOME) : undefined,
+            tmpDir: run.tmpDir,
+            settingsFile: run.settingsFile,
+        }));
+        const result = exec(srt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command: "true" }), {
+            cwd: probeDir,
+            encoding: "utf8",
+            stdio: "pipe",
+            windowsHide: true,
+            timeout: timeoutMs,
+            env: { PATH: env.PATH || "/usr/bin:/bin", HOME: env.HOME || os.homedir(), LANG: "C", TMPDIR: run.tmpDir },
+        });
+        if (!result?.error && result?.status === 0) return { ok: true };
+        const output = `${result?.stderr || ""}\n${result?.stdout || ""}`;
+        const known = explainSrtStartFailure(output, { exists });
+        if (known) return { ok: false, code: known.code, error: known.reason, fix: known.fix };
+        const detail = result?.error?.code === "ETIMEDOUT"
+            ? `it did not finish within ${Math.round(timeoutMs / 1000)}s`
+            : (firstLines(output) || result?.error?.message || `exit status ${result?.status}`);
+        return { ok: false, code: "ERR_SRT_PROBE_FAILED", error: `srt could not run a trivial command in its sandbox: ${detail}` };
+    } catch (error) {
+        return { ok: false, code: "ERR_SRT_PROBE_FAILED", error: `srt could not run a trivial command in its sandbox: ${error.message}` };
+    } finally {
+        if (run) {
+            try { fs.rmSync(run.dir, { recursive: true, force: true }); } catch { /* temp dir only */ }
+        }
+    }
+}
+
 function validateExtraPaths(kind, entries, { homeDir, hetzerHome, mountDir }) {
     const protectedPaths = [hetzerHome, path.join(homeDir, ".hetzer"), ...HOST_CREDENTIAL_PATHS.map((rel) => path.join(homeDir, rel))]
         .map(realPathOrResolved);

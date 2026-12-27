@@ -85,9 +85,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Ubuntu stays on 24.04: on the 26.04 image bubblewrap is refused the nested user namespace srt's
-        # seccomp step needs ("nested userns is capability-restricted"), so every enforcement test fails there.
-        os: [ubuntu-24.04, macos-latest]
+        # ubuntu-latest ran the 26.04 image in December 2026, which loads the bwrap-userns-restrict AppArmor profile;
+        # 24.04 does not load it, so both stay covered.
+        os: [ubuntu-latest, ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
       SRT_VERSION: 0.0.78 # keep in sync with SRT_TESTED_VERSION in cli/vault/srt-sandbox.mjs
@@ -103,7 +103,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap socat ripgrep
-          # Ubuntu 24.04 restricts unprivileged user namespaces, which bubblewrap needs.
+          # Ubuntu 24.04 and later strip capabilities from unprivileged user namespaces, which bubblewrap needs.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Install srt prerequisites (macOS)
         if: runner.os == 'macOS'
@@ -115,6 +115,23 @@ jobs:
           test "$(srt --version | tr -d '[:space:]')" = "$SRT_VERSION"
       - name: Check the version pin matches the code
         run: grep -q "SRT_TESTED_VERSION = \"$SRT_VERSION\"" cli/vault/srt-sandbox.mjs
+      - name: Doctor names the AppArmor restriction, then lift it (Ubuntu 25.04 and later)
+        # bwrap-userns-restrict runs every process bubblewrap starts without capabilities, whatever the sysctl
+        # says, so srt's seccomp helper cannot set up its nested user namespace. Before the profile is unloaded,
+        # doctor has to report srt as unusable and give the fix; afterwards the host matches 24.04 with the sysctl.
+        if: runner.os == 'Linux'
+        run: |
+          if ! sudo grep -q '^bwrap ' /sys/kernel/security/apparmor/profiles; then
+            echo "The bwrap-userns-restrict AppArmor profile is not loaded on this image."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/doctor-restricted"
+          cd "$RUNNER_TEMP/doctor-restricted"
+          node "$GITHUB_WORKSPACE/cli/bin/hetzer.js" doctor > doctor.log 2>&1 || true
+          cat doctor.log
+          grep -q "Sandbox (srt) .*cannot start a sandbox on this host \[WARN\]" doctor.log
+          grep -q "sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict" doctor.log
+          sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
       - name: Run srt tests, network allowlist included
         env:
           HETZER_SRT_NETWORK_TEST: "1"

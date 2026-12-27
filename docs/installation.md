@@ -231,7 +231,7 @@ hetzer doctor --fix
 
 The doctor command checks:
 - ✅ Node.js version compatibility (`^22.13.0 || >=23.4.0`, so built-in `node:sqlite` loads without a flag).
-- ✅ A usable sandbox engine: Docker or Podman running, or srt (macOS and Linux).
+- ✅ A usable sandbox engine: Docker or Podman running, or srt (macOS and Linux) that can start a sandbox on this host.
 - ✅ Non-root user permissions for `/var/run/docker.sock`.
 - ✅ File permissions on `.env` (`chmod 600` on POSIX systems).
 - ✅ Grimoire Vault database connectivity.

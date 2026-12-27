@@ -175,6 +175,34 @@ test("runDoctor treats Docker as optional when the srt sandbox engine is install
     }
 });
 
+test("runDoctor does not count an srt that cannot start a sandbox, and names the fix (Linux)", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-srt-refused-"));
+    try {
+        // `srt --version` works; the trivial sandboxed run is refused the way the Ubuntu 26.04 runner refused it.
+        const refused = "apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied\n";
+        const calls = [];
+        const exec = (cmd, args = []) => {
+            calls.push([cmd, ...args]);
+            if (cmd !== "srt") return { status: 1, stdout: "", stderr: "not found" };
+            return args[0] === "--version" ? { status: 0, stdout: "0.0.78\n" } : { status: 1, stdout: "", stderr: refused };
+        };
+        const out = collect();
+        const result = withPlatform("linux", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out }));
+        assert.ok(calls.some(([cmd, ...args]) => cmd === "srt" && args.includes("--settings") && args.at(-1) === "true"), "doctor runs a trivial command through srt");
+        assert.match(out.text, /Sandbox \(srt\) {5}: 0\.0\.78, but it cannot start a sandbox on this host \[WARN\]/);
+        const srtIssue = result.issues.find((issue) => /srt Is Installed but Cannot Start/.test(issue.title));
+        assert.ok(srtIssue, "the refused srt is its own issue");
+        assert.match(srtIssue.detail, /nested user namespace/);
+        assert.match(srtIssue.solution, /kernel\.apparmor_restrict_unprivileged_userns=0/);
+        assert.match(srtIssue.solution, /--sandbox-engine docker/);
+        const engineIssue = result.issues.find((issue) => /No sandbox engine/.test(issue.title));
+        assert.ok(engineIssue, "with no other engine, the sandbox-engine issue stays");
+        assert.doesNotMatch(engineIssue.solution, /npm install -g/, "srt is installed, so the fix is not to install it");
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
 test("runDoctor on Windows does not count srt, so a missing Docker stays the sandbox-engine issue", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-srt-win-"));
     try {
