@@ -351,14 +351,19 @@ test("srt network allowlist: a listed host is reachable and an unlisted one is n
         writeSrtSettings(run.settingsFile, buildSrtSettings({
             mountDir: project, homeDir: home, tmpDir: run.tmpDir, settingsFile: run.settingsFile, allowHosts: ["example.com"],
         }));
-        const sandboxed = (url) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command: "curl", commandArgs: ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", url] }), {
+        // The test is about the allowlist (does srt's proxy open the tunnel?), not certificate trust, so curl
+        // skips verification: inside the macOS sandbox, Apple's curl cannot verify a chain that outside it falls
+        // back to the system keychain for (example.com's Cloudflare chain on the macos-26 image of 2026-12-15).
+        // It also keeps the denial check honest: a TLS failure can no longer pass for a refused connection.
+        const sandboxed = (url) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command: "curl", commandArgs: ["-sS", "--insecure", "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", url] }), {
             cwd: project, encoding: "utf8", timeout: 60000,
             env: { PATH: process.env.PATH, HOME: home, LANG: "C", TMPDIR: run.tmpDir },
         });
         const allowed = sandboxed("https://example.com/");
         assert.equal(allowed.status, 0, `the listed host must be reachable: ${allowed.stderr}`);
+        assert.match(allowed.stdout, /^[23]\d\d$/, `the listed host must answer over HTTP: ${allowed.stdout}`);
         const denied = sandboxed("https://www.iana.org/");
-        assert.notEqual(denied.status === 0 && denied.stdout.startsWith("2"), true, "an unlisted host must not be reachable");
+        assert.notEqual(denied.status === 0 && /^[23]/.test(denied.stdout), true, "an unlisted host must not be reachable");
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(run.dir, { recursive: true, force: true });
