@@ -14,7 +14,9 @@ import {
     buildSrtSettings,
     createSrtRunDir,
     detectSrt,
+    explainSrtStartFailure,
     findUnreadableCommand,
+    probeSrt,
     validateSandboxHosts,
     writeSrtSettings,
 } from "./srt-sandbox.mjs";
@@ -483,9 +485,34 @@ function runSandboxChild(spawnFn, file, args, { env, cwd, interactive, secretsTo
     return pipeSanitizedChild(child, secretsToRedact, { outStream, errStream, root, timeoutMs });
 }
 
+// srt's own start-up errors are one short line each; the head kept here only has to hold one.
+const SRT_START_WATCH_CHARS = 4096;
+
+/**
+ * Forwards writes to `stream` and keeps the start of what was written, so that a run srt could not start can be
+ * explained afterwards. The text has already passed the redactor.
+ */
+function watchSrtStderr(stream) {
+    let head = "";
+    return {
+        stream: {
+            write(chunk, ...rest) {
+                if (head.length < SRT_START_WATCH_CHARS) head = `${head}${String(chunk)}`.slice(0, SRT_START_WATCH_CHARS);
+                return stream.write(chunk, ...rest);
+            },
+        },
+        text: () => head,
+    };
+}
+
+function srtStartFailureNotice(failure) {
+    return `[hetzer] srt could not start its sandbox on this host, so the command did not run. ${failure.reason}\n`
+        + `[hetzer] Fix:\n${failure.fix.split("\n").map((line) => `[hetzer]   ${line}`).join("\n")}\n`;
+}
+
 async function runSrtSandbox({
     engineCheck, effectiveOptions, mountPlan, env, secretsToRedact, injectedNames, brokerUrlNames,
-    outStream, errStream, baseEnv, spawnFn,
+    outStream, errStream, baseEnv, spawnFn, execSyncFn,
 }) {
     const allowHosts = validateSandboxHosts(effectiveOptions.sandboxAllowHosts || []);
     const unreadable = findUnreadableCommand({
@@ -498,6 +525,16 @@ async function runSrtSandbox({
         throw sandboxError("ERR_SANDBOX_COMMAND_UNREADABLE",
             `'${unreadable.path}' is under the home directory, which the srt sandbox cannot read, so the command would not start. `
             + `Re-open its directory with --sandbox-allow-read ${unreadable.suggestion} (credential stores under it stay hidden).`);
+    }
+    const interactive = Boolean(effectiveOptions.interactive);
+    // An interactive run hands srt the terminal, so its start-up error cannot be explained afterwards. On Linux,
+    // where the host can refuse srt's namespaces, a trivial run comes first (once per session, not per command).
+    if (interactive && process.platform === "linux") {
+        const probe = probeSrt(engineCheck, { exec: execSyncFn, env: baseEnv });
+        if (!probe.ok && probe.fix) {
+            throw sandboxError("ERR_SANDBOX_ENGINE_UNAVAILABLE",
+                `Sandbox unavailable: srt cannot start a sandbox on this host. ${probe.error}\nFix:\n${probe.fix.split("\n").map((line) => `  ${line}`).join("\n")}`);
+        }
     }
     const run = createSrtRunDir();
     try {
@@ -528,7 +565,8 @@ async function runSrtSandbox({
         );
         recordSandboxStart(effectiveOptions, baseEnv, { engine: "srt", engineVersion: engineCheck.version, allowHosts });
         const timeoutMs = effectiveOptions.timeoutMs ?? (effectiveOptions.timeout ? parseDuration(effectiveOptions.timeout) : undefined);
-        return await runSandboxChild(spawnFn, engineCheck.bin, buildSrtArgs({
+        const watched = interactive ? null : watchSrtStderr(errStream);
+        const result = await runSandboxChild(spawnFn, engineCheck.bin, buildSrtArgs({
             settingsFile: run.settingsFile,
             command: effectiveOptions.command,
             commandArgs: effectiveOptions.commandArgs,
@@ -536,13 +574,16 @@ async function runSrtSandbox({
             env: childEnv,
             // srt resolves its built-in write protections (.git/hooks, .git/config, rc files) against its working directory.
             cwd: mountPlan.mountDir,
-            interactive: Boolean(effectiveOptions.interactive),
+            interactive,
             secretsToRedact,
             outStream,
-            errStream,
+            errStream: watched ? watched.stream : errStream,
             root: effectiveOptions.root,
             timeoutMs,
         });
+        const failure = watched && result?.status !== 0 ? explainSrtStartFailure(watched.text()) : null;
+        if (failure) errStream.write(srtStartFailureNotice(failure));
+        return result;
     } finally {
         try { fs.rmSync(run.dir, { recursive: true, force: true }); } catch { /* temp dir only */ }
     }
@@ -583,7 +624,7 @@ export async function executeSandboxedProcess(options, {
             }
             return await runSrtSandbox({
                 engineCheck, effectiveOptions, mountPlan, env, secretsToRedact, injectedNames, brokerUrlNames,
-                outStream, errStream, baseEnv, spawnFn,
+                outStream, errStream, baseEnv, spawnFn, execSyncFn,
             });
         } finally {
             await Promise.all(brokers.map(async (opened) => {
