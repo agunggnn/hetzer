@@ -121,6 +121,44 @@ jobs:
           test "$(srt --version | tr -d '[:space:]')" = "$SRT_VERSION"
       - name: Check the version pin matches the code
         run: grep -q "SRT_TESTED_VERSION = \"$SRT_VERSION\"" cli/vault/srt-sandbox.mjs
+      # TEMPORARY (PR #59): find why sandboxed curl fails TLS verification on the macos-26 image of 2026-12-15.
+      - name: Diagnose srt TLS on macOS (temporary)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          set +e
+          echo "== curl on PATH"; which -a curl; curl -V | head -3
+          echo "== TLS-related env (names only)"; env | grep -iE '^(SSL|CURL|REQUESTS|NODE_EXTRA)_?[A-Z_]*=' | cut -d= -f1
+          ls -l /etc/ssl/cert.pem /private/etc/ssl/cert.pem 2>&1
+          echo "== outside srt, full env"; curl -sS -o /dev/null -w '%{http_code}\n' -m 20 https://example.com/
+          echo "== outside srt, test env"; env -i PATH="$PATH" HOME="$RUNNER_TEMP" LANG=C curl -sS -o /dev/null -w '%{http_code}\n' -m 20 https://example.com/
+          echo "== issuer chain seen from outside"; curl -sS -v -o /dev/null -m 20 https://example.com/ 2>&1 | grep -iE 'issuer|subject:|SSL connection|CAfile|CApath'
+          cat > "$GITHUB_WORKSPACE/.srt-diag.mjs" <<'JS'
+          import { spawnSync } from "node:child_process";
+          import fs from "node:fs";
+          import os from "node:os";
+          import path from "node:path";
+          import { buildSrtArgs, buildSrtSettings, createSrtRunDir, writeSrtSettings } from "./cli/vault/srt-sandbox.mjs";
+          const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "srt-diag-home-")));
+          const project = path.join(home, "proj"); fs.mkdirSync(project);
+          const run = createSrtRunDir();
+          writeSrtSettings(run.settingsFile, buildSrtSettings({ mountDir: project, homeDir: home, tmpDir: run.tmpDir, settingsFile: run.settingsFile, allowHosts: ["example.com"] }));
+          const inside = (label, command, args, extraEnv = {}) => {
+              const r = spawnSync("srt", buildSrtArgs({ settingsFile: run.settingsFile, command, commandArgs: args }), {
+                  cwd: project, encoding: "utf8", timeout: 60000,
+                  env: { PATH: process.env.PATH, HOME: home, LANG: "C", TMPDIR: run.tmpDir, ...extraEnv },
+              });
+              console.log(`== inside srt: ${label} -> exit ${r.status}`);
+              console.log(String(r.stdout).slice(0, 1500));
+              console.log(String(r.stderr).split("\n").filter((l) => /issuer|subject:|SSL|CAfile|CApath|error|proxy|Connected|CONNECT|HTTP\//i.test(l)).slice(0, 40).join("\n"));
+          };
+          inside("curl -v", "curl", ["-sS", "-v", "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", "https://example.com/"]);
+          inside("/usr/bin/curl", "/usr/bin/curl", ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", "https://example.com/"]);
+          inside("curl --cacert /etc/ssl/cert.pem", "curl", ["-sS", "--cacert", "/etc/ssl/cert.pem", "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", "https://example.com/"]);
+          inside("env and cert file", "/bin/sh", ["-c", "env | cut -d= -f1 | sort | tr '\\n' ' '; echo; ls -l /etc/ssl/cert.pem; head -c 60 /etc/ssl/cert.pem >/dev/null && echo cert-readable"]);
+          JS
+          node "$GITHUB_WORKSPACE/.srt-diag.mjs" 2>&1 | sed 's/^/  /'
+          rm -f "$GITHUB_WORKSPACE/.srt-diag.mjs"
       - name: Run srt tests, network allowlist included
         env:
           HETZER_SRT_NETWORK_TEST: "1"
