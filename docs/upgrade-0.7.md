@@ -69,3 +69,33 @@ First-run fixes; no vault or key format change.
 - `hetzer doctor` reports a missing Docker socket as "not running" instead of a permission problem, shows one
   "No sandbox engine" issue instead of one per Docker component, and checks Compose only for a project's own Compose file.
 - New workspaces' `.env.example` no longer carries an unused `HETZER_VERSION` line.
+
+## 0.7.2
+
+`hetzer doctor` fixes; no vault, key or CLI option change.
+
+- The `Agent Containment` line says "Ephemeral sandbox available" only when a sandbox engine is usable (a running
+  Docker or Podman, or srt on macOS and Linux) and names it. With none, it reads "No sandbox engine available" and is
+  marked `[WARN]`, matching the single "No sandbox engine" issue. A running Podman now counts as an engine, as it
+  already did for `hetzer exec --sandbox`.
+- Doctor no longer checks Docker Compose or validates a project's `docker-compose.yml`: Hetzer has not run Compose since
+  0.6.0. A leftover Compose file no longer produces a `Docker Compose [FAIL]` line or issue.
+- On Windows, a `docker-compose.yml` no longer counts as agent containment. Only `.hetzer/exec-policy.json` clears the
+  "Agent Operating Bare-Metal Without Container Sandbox" warning, so a project that relied on a Compose file to silence
+  it now sees it.
+
+## 0.7.3
+
+srt on Ubuntu 25.04 and later; no vault, key or CLI option change.
+
+- `hetzer doctor` runs a trivial command through srt instead of trusting `srt --version`. On a host that refuses srt's
+  sandbox it shows `Sandbox (srt) : <version>, but it cannot start a sandbox on this host [WARN]`, does not count srt
+  as a sandbox engine, and adds an issue with the cause and the fix.
+- The cause doctor names most often: Ubuntu 25.04 and later (26.04 LTS included) load the AppArmor profile
+  `bwrap-userns-restrict`, which removes capabilities from everything bubblewrap starts, so srt's seccomp helper fails
+  with `nested userns is capability-restricted`. Setting `kernel.apparmor_restrict_unprivileged_userns=0` alone does
+  not lift it; see [agent-sandbox.md](agent-sandbox.md#install-srt-on-linux) for the fix and what it costs.
+- `hetzer exec --sandbox-engine srt` (and `auto` when it falls back to srt) prints that fix after srt's own error.
+  `hetzer agent` on Linux runs the same trivial command first and stops with the fix before starting the agent.
+- `npm run verify` treats a host that refuses srt like a host without srt (no real-srt enforcement to check) and records
+  why. The CI job that installs srt still requires real enforcement.

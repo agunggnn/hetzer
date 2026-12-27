@@ -7,7 +7,6 @@ import test from "node:test";
 import {
     applyDoctorFixes,
     checkDockerCli,
-    checkDockerCompose,
     checkDockerDaemon,
     checkFilePermissions,
     checkNodeRuntime,
@@ -16,6 +15,22 @@ import {
     getOperatingSystemInfo,
     runDoctor,
 } from "./doctor.mjs";
+
+// Runs fn with process.platform faked, so Windows paths are covered on every CI runner.
+function withPlatform(platform, fn) {
+    const original = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { ...original, value: platform });
+    try {
+        return fn();
+    } finally {
+        Object.defineProperty(process, "platform", original);
+    }
+}
+
+function collect() {
+    const sink = { text: "", write: (chunk) => { sink.text += chunk; } };
+    return sink;
+}
 
 test("getOperatingSystemInfo detects current platform and architecture", () => {
     const info = getOperatingSystemInfo();
@@ -85,11 +100,14 @@ test("checkDockerDaemon reads a missing socket as a stopped daemon, not a permis
     assert.doesNotMatch(check.guide, /usermod/);
 });
 
-test("runDoctor reports one sandbox-engine issue, not one per Docker part, and skips Compose without a Compose file", () => {
+test("runDoctor reports one sandbox-engine issue, not one per Docker part, and never checks Compose", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-noengine-"));
     let output = "";
     try {
+        // A Compose file left over from a release before 0.6.0 must not bring the Compose check back.
+        fs.writeFileSync(path.join(tempRoot, "docker-compose.yml"), "services: {}\n");
         const exec = (cmd, args) => {
+            assert.equal(args.includes("compose"), false, "doctor does not run docker compose");
             if (cmd === "docker" && args.includes("--version")) return { status: 0, stdout: "Docker version 29.0.0\n" };
             return { status: 1, stdout: "", stderr: "dial unix /var/run/docker.sock: connect: no such file or directory" };
         };
@@ -99,22 +117,12 @@ test("runDoctor reports one sandbox-engine issue, not one per Docker part, and s
         assert.match(dockerIssues[0].title, /No sandbox engine/);
         assert.match(dockerIssues[0].detail, /work without one/);
         if (process.platform !== "win32") assert.match(dockerIssues[0].solution, /sandbox-runtime/);
-        assert.doesNotMatch(output, /Docker Compose/);
+        assert.doesNotMatch(output, /Compose/);
+        assert.equal(result.issues.some((issue) => /Compose/.test(issue.title)), false);
         assert.match(output, /Docker Engine {5}: Not running \[FAIL\]/);
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
-});
-
-test("checkDockerCompose handles missing compose v2 plugin on Linux", () => {
-    const missingExec = () => ({
-        status: 1,
-        stderr: "docker: 'compose' is not a docker command.",
-    });
-    const linuxOs = { platform: "linux", arch: "x64", name: "Ubuntu 24.04 LTS", isUbuntu: true };
-    const check = checkDockerCompose(missingExec, linuxOs);
-    assert.equal(check.ok, false);
-    assert.match(check.guide, /apt-get install -y docker-compose-plugin/);
 });
 
 test("checkFilePermissions checks file mode", () => {
@@ -153,24 +161,127 @@ test("runDoctor formats report and returns health status", () => {
     fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
-test("runDoctor treats Docker as optional when the srt sandbox engine is installed", () => {
+test("runDoctor treats Docker as optional when the srt sandbox engine is installed (Linux)", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-srt-"));
-    let output = "";
     try {
         const exec = (cmd) => (cmd === "srt" ? { status: 0, stdout: "0.0.78\n" } : { status: 1, stdout: "", stderr: "not found" });
-        const result = runDoctor({ root: tempRoot, defaultHome: "", exec, out: { write: (chunk) => { output += chunk; } } });
-        assert.match(output, process.platform === "win32" ? /Docker CLI {8}: Not detected \[FAIL\]/ : /Docker CLI {8}: Not detected \[INFO\]/);
-        if (process.platform === "win32") {
-            // Hetzer does not run srt on Windows, so a missing Docker stays a reported issue there, pointing at Docker.
-            assert.match(output, /Sandbox \(srt\) {5}: Not supported on this platform/);
-            const sandboxIssue = result.issues.find((issue) => /No sandbox engine/.test(issue.title));
-            assert.ok(sandboxIssue, "Windows without Docker reports the missing sandbox engine");
-            assert.match(sandboxIssue.solution, /Docker Desktop/);
-            assert.doesNotMatch(sandboxIssue.solution, /sandbox-runtime/);
-        } else {
-            assert.match(output, /Sandbox \(srt\) {5}: 0\.0\.78 \[OK\]/);
-            assert.equal(result.issues.some((issue) => /Docker|sandbox engine/i.test(issue.title)), false);
-        }
+        const out = collect();
+        const result = withPlatform("linux", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out }));
+        assert.match(out.text, /Docker CLI {8}: Not detected \[INFO\]/);
+        assert.match(out.text, /Sandbox \(srt\) {5}: 0\.0\.78 \[OK\]/);
+        assert.equal(result.issues.some((issue) => /Docker|sandbox engine/i.test(issue.title)), false);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor does not count an srt that cannot start a sandbox, and names the fix (Linux)", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-srt-refused-"));
+    try {
+        // `srt --version` works; the trivial sandboxed run is refused the way the Ubuntu 26.04 runner refused it.
+        const refused = "apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied\n";
+        const calls = [];
+        const exec = (cmd, args = []) => {
+            calls.push([cmd, ...args]);
+            if (cmd !== "srt") return { status: 1, stdout: "", stderr: "not found" };
+            return args[0] === "--version" ? { status: 0, stdout: "0.0.78\n" } : { status: 1, stdout: "", stderr: refused };
+        };
+        const out = collect();
+        const result = withPlatform("linux", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out }));
+        assert.ok(calls.some(([cmd, ...args]) => cmd === "srt" && args.includes("--settings") && args.at(-1) === "true"), "doctor runs a trivial command through srt");
+        assert.match(out.text, /Sandbox \(srt\) {5}: 0\.0\.78, but it cannot start a sandbox on this host \[WARN\]/);
+        const srtIssue = result.issues.find((issue) => /srt Is Installed but Cannot Start/.test(issue.title));
+        assert.ok(srtIssue, "the refused srt is its own issue");
+        assert.match(srtIssue.detail, /nested user namespace/);
+        assert.match(srtIssue.solution, /kernel\.apparmor_restrict_unprivileged_userns=0/);
+        assert.match(srtIssue.solution, /--sandbox-engine docker/);
+        const engineIssue = result.issues.find((issue) => /No sandbox engine/.test(issue.title));
+        assert.ok(engineIssue, "with no other engine, the sandbox-engine issue stays");
+        assert.doesNotMatch(engineIssue.solution, /npm install -g/, "srt is installed, so the fix is not to install it");
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor on Windows does not count srt, so a missing Docker stays the sandbox-engine issue", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-srt-win-"));
+    try {
+        const exec = (cmd) => (cmd === "srt" ? { status: 0, stdout: "0.0.78\n" } : { status: 1, stdout: "", stderr: "not found" });
+        const out = collect();
+        const result = withPlatform("win32", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out }));
+        assert.match(out.text, /Docker CLI {8}: Not detected \[FAIL\]/);
+        assert.match(out.text, /Sandbox \(srt\) {5}: Not supported on this platform/);
+        const sandboxIssue = result.issues.find((issue) => /No sandbox engine/.test(issue.title));
+        assert.ok(sandboxIssue, "Windows without Docker reports the missing sandbox engine");
+        assert.match(sandboxIssue.solution, /Docker Desktop/);
+        assert.doesNotMatch(sandboxIssue.solution, /sandbox-runtime/);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor on Windows with no engine and a leftover Compose file reports no sandbox and no Compose failure", () => {
+    // The reported case: Windows 10, no Docker, srt unsupported, an agent config and a pre-0.6.0 Compose file.
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-win-noengine-"));
+    try {
+        fs.writeFileSync(path.join(tempRoot, "CLAUDE.md"), "# Project\n");
+        fs.writeFileSync(path.join(tempRoot, "docker-compose.yml"), "services: {}\n");
+        const calls = [];
+        const exec = (cmd, args) => {
+            calls.push([cmd, ...args]);
+            return { status: 1, stdout: "", stderr: `'${cmd}' is not recognized as an internal or external command` };
+        };
+        const out = collect();
+        const result = withPlatform("win32", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out }));
+
+        assert.doesNotMatch(out.text, /Ephemeral sandbox available/);
+        assert.match(out.text, /Agent Containment : .*\[WARN\]/);
+        assert.doesNotMatch(out.text, /Agent Containment : .*\[OK\]/);
+        assert.doesNotMatch(out.text, /Compose/);
+        assert.equal(calls.some((call) => call.includes("compose")), false);
+        assert.equal(result.issues.some((issue) => /Compose/.test(issue.title)), false);
+
+        const engineIssues = result.issues.filter((issue) => /No sandbox engine/.test(issue.title));
+        assert.equal(engineIssues.length, 1);
+        // A Compose file is not containment, so the bare-metal warning is not suppressed by it.
+        assert.ok(result.issues.some((issue) => issue.title === "Agent Operating Bare-Metal Without Container Sandbox"));
+        assert.equal(result.ok, false);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor on Windows says a sandbox is available only when Docker is running", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-win-docker-"));
+    try {
+        fs.writeFileSync(path.join(tempRoot, "CLAUDE.md"), "# Project\n");
+        fs.mkdirSync(path.join(tempRoot, ".hetzer"), { recursive: true });
+        fs.writeFileSync(path.join(tempRoot, ".hetzer", "exec-policy.json"), "{}\n");
+        const exec = (cmd, args) => {
+            if (cmd === "docker" && args.includes("--version")) return { status: 0, stdout: "Docker version 27.1.1\n" };
+            if (cmd === "docker" && args.includes("info")) return { status: 0, stdout: '"27.1.1"\n' };
+            return { status: 1, stdout: "", stderr: "not found" };
+        };
+        const out = collect();
+        const result = withPlatform("win32", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out }));
+        assert.match(out.text, /Agent Containment : Ephemeral sandbox available \(Docker\), 0 raw tokens found \[OK\]/);
+        assert.equal(result.issues.some((issue) => /No sandbox engine|Bare-Metal/.test(issue.title)), false);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor counts a running Podman as a sandbox engine when Docker is missing", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-podman-"));
+    try {
+        fs.writeFileSync(path.join(tempRoot, "CLAUDE.md"), "# Project\n");
+        const exec = (cmd) => (cmd === "podman" ? { status: 0, stdout: "podman version 5.2.0\n" } : { status: 1, stdout: "", stderr: "not found" });
+        const out = collect();
+        const result = withPlatform("linux", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out }));
+        assert.match(out.text, /Docker CLI {8}: Not detected \[INFO\]/);
+        assert.match(out.text, /Podman Engine {5}: Running \[OK\]/);
+        assert.match(out.text, /Agent Containment : Ephemeral sandbox available \(Podman\), 0 raw tokens found \[OK\]/);
+        assert.equal(result.issues.some((issue) => /No sandbox engine/.test(issue.title)), false);
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -204,38 +315,26 @@ test("runDoctor warns when the master key is stored in the workspace .env", () =
     }
 });
 
-test("runDoctor validates a Compose file only when the project has one", () => {
+test("runDoctor does not check or validate a project's Compose file", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-compose-"));
-    fs.writeFileSync(path.join(tempRoot, ".env"), "HETZER_VAULT_PATH=\n");
-    const run = () => {
-        let output = "";
-        const composeConfigCalls = [];
+    try {
+        fs.writeFileSync(path.join(tempRoot, ".env"), "HETZER_VAULT_PATH=\n");
+        fs.writeFileSync(path.join(tempRoot, "docker-compose.yml"), "services: {}\n");
+        const composeCalls = [];
         const exec = (cmd, args) => {
-            if (args.includes("config")) {
-                composeConfigCalls.push(args);
-                return { status: 1, stderr: "no configuration file provided: not found" };
+            if (args.includes("compose")) {
+                composeCalls.push(args);
+                return { status: 1, stderr: "docker: 'compose' is not a docker command." };
             }
             if (args.includes("--version")) return { status: 0, stdout: "Docker version 27.1.1\n" };
             if (args.includes("info")) return { status: 0, stdout: '"27.1.1"\n' };
-            if (args.includes("compose")) return { status: 0, stdout: "Docker Compose version v2.29.1\n" };
             return { status: 0 };
         };
-        const result = runDoctor({ root: tempRoot, defaultHome: tempRoot, exec, out: { write: (chunk) => { output += chunk; } } });
-        return { result, output, composeConfigCalls };
-    };
-    try {
-        // A project as 'hetzer init' leaves it: no Compose file, so nothing to validate and nothing to fail on.
-        const initialized = run();
-        assert.equal(initialized.composeConfigCalls.length, 0);
-        assert.equal(initialized.result.issues.some((issue) => issue.title === "Docker Compose Validation Failed"), false);
-        assert.doesNotMatch(initialized.output, /Compose Config/);
-
-        // A project that brings its own Compose file still gets it checked.
-        fs.writeFileSync(path.join(tempRoot, "docker-compose.yml"), "services: {}\n");
-        const withCompose = run();
-        assert.equal(withCompose.composeConfigCalls.length, 1);
-        assert.equal(withCompose.result.issues.some((issue) => issue.title === "Docker Compose Validation Failed"), true);
-        assert.match(withCompose.output, /Compose Config\s+: Configuration issue \[FAIL\]/);
+        const out = collect();
+        const result = runDoctor({ root: tempRoot, defaultHome: tempRoot, exec, out });
+        assert.equal(composeCalls.length, 0);
+        assert.doesNotMatch(out.text, /Compose/);
+        assert.equal(result.issues.some((issue) => /Compose/.test(issue.title)), false);
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -290,4 +389,38 @@ test("checkAgentSandboxSafety flags plaintext API keys and bare-metal agent exec
     }
 });
 
+test("checkAgentSandboxSafety claims an ephemeral sandbox only when an engine is usable", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-summary-"));
+    try {
+        fs.writeFileSync(path.join(tempRoot, "CLAUDE.md"), "# Project\n");
+        const none = withPlatform("linux", () => checkAgentSandboxSafety(tempRoot, { homeDir: null }));
+        assert.equal(none.ok, true);
+        assert.equal(none.sandboxAvailable, false);
+        assert.equal(none.summary, "No sandbox engine available, 0 raw tokens found");
 
+        const srt = withPlatform("linux", () => checkAgentSandboxSafety(tempRoot, { homeDir: null, sandboxEngine: "srt" }));
+        assert.equal(srt.sandboxAvailable, true);
+        assert.equal(srt.summary, "Ephemeral sandbox available (srt), 0 raw tokens found");
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("checkAgentSandboxSafety on Windows does not treat a Compose file as containment", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-win-compose-"));
+    try {
+        fs.writeFileSync(path.join(tempRoot, "CLAUDE.md"), "# Project\n");
+        fs.writeFileSync(path.join(tempRoot, "docker-compose.yml"), "services: {}\n");
+        const withCompose = withPlatform("win32", () => checkAgentSandboxSafety(tempRoot, { homeDir: null, sandboxEngine: "Docker" }));
+        assert.equal(withCompose.ok, false);
+        assert.ok(withCompose.issues.some((issue) => issue.type === "UNCONTAINED_AGENT_HOST_ACCESS"));
+
+        fs.mkdirSync(path.join(tempRoot, ".hetzer"), { recursive: true });
+        fs.writeFileSync(path.join(tempRoot, ".hetzer", "exec-policy.json"), "{}\n");
+        const withPolicy = withPlatform("win32", () => checkAgentSandboxSafety(tempRoot, { homeDir: null, sandboxEngine: "Docker" }));
+        assert.equal(withPolicy.ok, true);
+        assert.equal(withPolicy.summary, "Ephemeral sandbox available (Docker), 0 raw tokens found");
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
