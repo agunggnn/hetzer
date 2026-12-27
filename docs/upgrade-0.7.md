@@ -69,3 +69,17 @@ First-run fixes; no vault or key format change.
 - `hetzer doctor` reports a missing Docker socket as "not running" instead of a permission problem, shows one
   "No sandbox engine" issue instead of one per Docker component, and checks Compose only for a project's own Compose file.
 - New workspaces' `.env.example` no longer carries an unused `HETZER_VERSION` line.
+
+## 0.7.2
+
+`hetzer doctor` fixes; no vault, key or CLI option change.
+
+- The `Agent Containment` line says "Ephemeral sandbox available" only when a sandbox engine is usable (a running
+  Docker or Podman, or srt on macOS and Linux) and names it. With none, it reads "No sandbox engine available" and is
+  marked `[WARN]`, matching the single "No sandbox engine" issue. A running Podman now counts as an engine, as it
+  already did for `hetzer exec --sandbox`.
+- Doctor no longer checks Docker Compose or validates a project's `docker-compose.yml`: Hetzer has not run Compose since
+  0.6.0. A leftover Compose file no longer produces a `Docker Compose [FAIL]` line or issue.
+- On Windows, a `docker-compose.yml` no longer counts as agent containment. Only `.hetzer/exec-policy.json` clears the
+  "Agent Operating Bare-Metal Without Container Sandbox" warning, so a project that relied on a Compose file to silence
+  it now sees it.

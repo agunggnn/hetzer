@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { auditAgentContext } from "../skills/audit.mjs";
+import { detectContainerEngine } from "../vault/sandbox.mjs";
 import { scanText } from "../vault/sniffer.mjs";
 import { detectSrt, SRT_PACKAGE, SRT_TESTED_VERSION } from "../vault/srt-sandbox.mjs";
 import { NODE_ENGINE_RANGE, supportsNodeSqlite } from "./node-version.mjs";
@@ -123,26 +124,6 @@ export function checkDockerDaemon(exec = spawnSync, osInfo = getOperatingSystemI
     }
 }
 
-export function checkDockerCompose(exec = spawnSync, osInfo = getOperatingSystemInfo()) {
-    try {
-        const result = exec("docker", ["compose", "version"], { encoding: "utf8", windowsHide: true });
-        if (result.status === 0) {
-            const versionStr = String(result.stdout || "").trim();
-            return { ok: true, version: versionStr };
-        }
-        const guide = osInfo.platform === "linux"
-            ? "Docker Compose v2 plugin not found. On Ubuntu install with:\n    sudo apt-get update && sudo apt-get install -y docker-compose-plugin"
-            : "Docker Compose v2 not found. Ensure Docker Desktop is properly installed.";
-        return {
-            ok: false,
-            error: String(result.stderr || result.stdout || "Docker Compose v2 plugin not found.").trim(),
-            guide,
-        };
-    } catch (err) {
-        return { ok: false, error: err.message, guide: "Ensure Docker Compose v2 plugin is installed." };
-    }
-}
-
 export function checkFilePermissions(targetPath) {
     if (process.platform === "win32") {
         return { ok: true, mode: "Windows ACL", note: "Managed by Windows ACL" };
@@ -244,7 +225,12 @@ export function checkAgentContextHealth(root) {
     }
 }
 
-export function checkAgentSandboxSafety(root, { homeDir = os.homedir(), fsModule = fs } = {}) {
+/**
+ * Looks for plaintext secrets in agent configuration and for uncontained agent execution on Windows.
+ * `sandboxEngine` names the usable sandbox engine ("Docker", "Podman" or "srt"), or is null when none is;
+ * the summary says a sandbox is available only when one is.
+ */
+export function checkAgentSandboxSafety(root, { homeDir = os.homedir(), fsModule = fs, sandboxEngine = null } = {}) {
     const issues = [];
     let checkedFilesCount = 0;
     let rawTokensCount = 0;
@@ -294,9 +280,9 @@ export function checkAgentSandboxSafety(root, { homeDir = os.homedir(), fsModule
 
     // Windows bare-metal containment boundary check
     if (process.platform === "win32" && hasAgentConfig) {
+        // A Compose file does not contain an agent (Hetzer stopped running Compose in 0.6.0); only an exec policy counts.
         const hasExecPolicy = fsModule.existsSync(path.join(root, ".hetzer", "exec-policy.json"));
-        const hasCompose = fsModule.existsSync(path.join(root, "docker-compose.yml"));
-        if (!hasExecPolicy && !hasCompose) {
+        if (!hasExecPolicy) {
             issues.push({
                 type: "UNCONTAINED_AGENT_HOST_ACCESS",
                 title: "Agent Operating Bare-Metal Without Container Sandbox",
@@ -307,7 +293,10 @@ export function checkAgentSandboxSafety(root, { homeDir = os.homedir(), fsModule
     }
 
     const ok = issues.length === 0;
-    let summary = "Ephemeral sandbox available, 0 raw tokens found";
+    const sandboxAvailable = Boolean(sandboxEngine);
+    let summary = sandboxAvailable
+        ? `Ephemeral sandbox available (${sandboxEngine}), 0 raw tokens found`
+        : "No sandbox engine available, 0 raw tokens found";
     if (!ok) {
         if (rawTokensCount > 0) {
             summary = `${rawTokensCount} raw secret(s) found in agent config`;
@@ -321,6 +310,7 @@ export function checkAgentSandboxSafety(root, { homeDir = os.homedir(), fsModule
     return {
         ok,
         hasAgentConfig,
+        sandboxAvailable,
         checkedFilesCount,
         rawTokensCount,
         summary,
@@ -336,38 +326,17 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
     const nodeCheck = checkNodeRuntime();
     const cliCheck = checkDockerCli(exec);
     const daemonCheck = checkDockerDaemon(exec, osInfo);
-    const composeCheck = checkDockerCompose(exec, osInfo);
+    // Same probe and order as 'hetzer exec --sandbox' (auto): Docker, then Podman, then srt.
+    const podmanCheck = daemonCheck.ok ? { ok: false, skipped: true } : detectContainerEngine(exec, "podman");
     const srtCheck = detectSrt(exec);
-    // Docker is only needed for container sandboxes; the srt engine covers --sandbox without it.
-    const containerOptional = srtCheck.ok;
+    const sandboxEngine = daemonCheck.ok ? "Docker" : (podmanCheck.ok ? "Podman" : (srtCheck.ok ? "srt" : null));
+    // Docker is only needed for container sandboxes; Podman or srt covers --sandbox without it.
+    const dockerOptional = sandboxEngine !== null;
 
     const isGlobal = Boolean(defaultHome && root === defaultHome);
     const envFile = path.join(root, ".env");
     const envExists = fs.existsSync(envFile);
     const permCheck = envExists ? checkFilePermissions(envFile) : checkFilePermissions(root);
-
-    let composeConfigValid = null;
-    let composeConfigError = "";
-    // Hetzer no longer writes a Compose file. Validate one only when the project has its own.
-    const hasComposeFile = fs.existsSync(path.join(root, "docker-compose.yml"));
-    if (envExists && hasComposeFile && composeCheck.ok && daemonCheck.ok) {
-        try {
-            const result = exec(
-                "docker",
-                ["compose", "--project-directory", root, "--env-file", envFile, "config", "--quiet"],
-                { cwd: root, encoding: "utf8", windowsHide: true }
-            );
-            if (result.status === 0) {
-                composeConfigValid = true;
-            } else {
-                composeConfigValid = false;
-                composeConfigError = String(result.stderr || result.stdout || "").trim();
-            }
-        } catch (err) {
-            composeConfigValid = false;
-            composeConfigError = err.message;
-        }
-    }
 
     out.write("================================================================================\n");
     out.write("  HETZER CORE - COMPATIBILITY & SYSTEM DOCTOR\n");
@@ -380,8 +349,9 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
     const nodeTag = nodeCheck.ok ? "[OK]" : "[FAIL]";
     out.write(`  Node.js Runtime   : ${nodeCheck.message} ${nodeTag}\n`);
 
-    // Docker is optional: it backs container sandboxes, and Compose matters only for a project's own Compose file.
-    const dockerTag = containerOptional ? "[INFO]" : "[FAIL]";
+    // Docker is optional: it is one of the sandbox engines. Hetzer does not run Docker Compose (removed in 0.6.0),
+    // so doctor does not check for it.
+    const dockerTag = dockerOptional ? "[INFO]" : "[FAIL]";
     if (cliCheck.ok) {
         out.write(`  Docker CLI        : ${cliCheck.version} [OK]\n`);
     } else {
@@ -394,10 +364,8 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
         out.write(`  Docker Engine     : ${daemonCheck.isPermissionDenied ? "Permission denied" : "Not running"} ${dockerTag}\n`);
     }
 
-    if (composeCheck.ok) {
-        out.write(`  Docker Compose    : ${composeCheck.version} [OK]\n`);
-    } else if (hasComposeFile) {
-        out.write(`  Docker Compose    : Plugin v2 Not Found [FAIL]\n`);
+    if (podmanCheck.ok) {
+        out.write("  Podman Engine     : Running [OK]\n");
     }
 
     // Container-free sandbox engine
@@ -419,11 +387,6 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
         out.write(keyInWorkspace
             ? "  Master Key        : Stored in the workspace .env, next to the vault [WARN]\n"
             : "  Master Key        : Not stored in the workspace [OK]\n");
-        if (composeConfigValid === true) {
-            out.write(`  Compose Config    : Configuration valid [OK]\n`);
-        } else if (composeConfigValid === false) {
-            out.write(`  Compose Config    : Configuration issue [FAIL]\n`);
-        }
     } else {
         out.write(`  Instance Status   : Not yet initialized (Run 'hetzer init') [INFO]\n`);
     }
@@ -438,8 +401,9 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
     }
 
     // Agent Containment & Ephemeral Sandbox Status
-    const agentSandboxCheck = checkAgentSandboxSafety(root);
-    const sandboxTag = agentSandboxCheck.ok ? "[OK]" : "[WARN]";
+    const agentSandboxCheck = checkAgentSandboxSafety(root, { sandboxEngine });
+    // An agent configuration with no usable engine is the "No sandbox engine" issue below, so it is not [OK] here.
+    const sandboxTag = agentSandboxCheck.ok && (sandboxEngine || !agentSandboxCheck.hasAgentConfig) ? "[OK]" : "[WARN]";
     out.write(`  Agent Containment : ${agentSandboxCheck.summary} ${sandboxTag}\n`);
 
     out.write("================================================================================\n");
@@ -453,7 +417,7 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
         });
     }
     // One issue for a missing sandbox engine, not one per Docker component.
-    if ((!cliCheck.ok || !daemonCheck.ok) && !containerOptional) {
+    if (!sandboxEngine) {
         const dockerFix = !cliCheck.ok
             ? (osInfo.platform === "linux"
                 ? "Install Docker:\n    sudo apt-get update && sudo apt-get install -y docker.io"
@@ -461,24 +425,10 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
             : daemonCheck.guide;
         issues.push({
             title: "No sandbox engine for 'hetzer exec --sandbox' and 'hetzer agent'",
-            detail: `${!cliCheck.ok ? "Docker is not installed" : daemonCheck.error}. The vault, 'hetzer exec' without --sandbox, 'hetzer protect' and the Git hooks work without one.`,
+            detail: `${!cliCheck.ok ? "Docker is not installed" : String(daemonCheck.error || "").replace(/\.$/, "")}. The vault, 'hetzer exec' without --sandbox, 'hetzer protect' and the Git hooks work without one.`,
             solution: srtCheck.unsupported
                 ? dockerFix
-                : `Install the container-free srt engine:\n    npm install -g ${SRT_PACKAGE}@${SRT_TESTED_VERSION}\nOr use Docker. ${dockerFix}`,
-        });
-    }
-    if (!composeCheck.ok && hasComposeFile) {
-        issues.push({
-            title: "Docker Compose v2 Plugin Not Found",
-            detail: composeCheck.error,
-            solution: composeCheck.guide,
-        });
-    }
-    if (composeConfigValid === false) {
-        issues.push({
-            title: "Docker Compose Validation Failed",
-            detail: composeConfigError,
-            solution: "Check docker-compose.yml syntax or re-run 'hetzer init'.",
+                : `Install the container-free srt engine:\n    npm install -g ${SRT_PACKAGE}@${SRT_TESTED_VERSION}\nOr use Docker or Podman. ${dockerFix}`,
         });
     }
     if (keyInWorkspace) {
