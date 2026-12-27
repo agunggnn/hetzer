@@ -169,7 +169,7 @@ async function ensureMcpSession({ endpointUrl, fetchFn }) {
             params: {
                 protocolVersion: "2024-11-05",
                 capabilities: {},
-                clientInfo: { name: "hetzer-cli", version: "0.7.3" },
+                clientInfo: { name: "hetzer-cli", version: "0.7.4" },
             },
         };
         const { data, sessionId } = await sendMcpRequest({

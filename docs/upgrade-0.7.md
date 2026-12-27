@@ -49,14 +49,6 @@ installed.
 - New audit events: `AGENT_EXIT`, `CANARY_PLANTED`, `CANARY_REMOVED`; `SANDBOX_EXEC` gains `engineVersion`,
   `allowHosts` and `agent`. See [audit-event-schema.md](audit-event-schema.md).
 
-## 0.7.2
-
-No vault or key format change.
-
-- When the vault file cannot be opened or created, Hetzer now says which file and why it may be refused
-  (`ERR_VAULT_OPEN_FAILED`) instead of SQLite's bare "unable to open database file". Run `hetzer doctor` to see which
-  workspace a command uses.
-
 ## 0.7.1
 
 First-run fixes; no vault or key format change.
@@ -107,3 +99,11 @@ srt on Ubuntu 25.04 and later; no vault, key or CLI option change.
   `hetzer agent` on Linux runs the same trivial command first and stops with the fix before starting the agent.
 - `npm run verify` treats a host that refuses srt like a host without srt (no real-srt enforcement to check) and records
   why. The CI job that installs srt still requires real enforcement.
+
+## 0.7.4
+
+No vault or key format change.
+
+- When the vault file cannot be opened or created, Hetzer now says which file and why it may be refused
+  (`ERR_VAULT_OPEN_FAILED`) instead of SQLite's bare "unable to open database file". Run `hetzer doctor` to see which
+  workspace a command uses.
