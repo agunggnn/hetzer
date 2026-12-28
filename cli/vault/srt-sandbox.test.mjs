@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import tls from "node:tls";
 
 import { parseArguments } from "./exec.mjs";
 import { Grimoire } from "./hetzer-vault.mjs";
@@ -14,8 +15,11 @@ import {
     buildSrtArgs,
     buildSrtSettings,
     createSrtRunDir,
+    BWRAP_APPARMOR_PROFILE,
     detectSrt,
+    explainSrtStartFailure,
     findUnreadableCommand,
+    probeSrt,
     SRT_TESTED_VERSION,
     validateSandboxHosts,
     writeSrtSettings,
@@ -262,6 +266,122 @@ test("executeSandboxedProcess with srt passes settings by file, keeps the master
     }
 });
 
+// What srt 0.0.78 printed for every run on the GitHub ubuntu-26.04 runner image.
+const NESTED_USERNS_REFUSED = "apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied\n";
+
+test("explainSrtStartFailure names the AppArmor profile and the fix for a refused nested user namespace", () => {
+    const withProfile = explainSrtStartFailure(NESTED_USERNS_REFUSED, { exists: (file) => file === BWRAP_APPARMOR_PROFILE });
+    assert.equal(withProfile.code, "ERR_SRT_USERNS_RESTRICTED");
+    assert.match(withProfile.reason, /bwrap-userns-restrict/);
+    assert.match(withProfile.reason, /alone does not lift it/);
+    assert.match(withProfile.fix, /sudo apparmor_parser -R \/etc\/apparmor\.d\/bwrap-userns-restrict/);
+    assert.match(withProfile.fix, /kernel\.apparmor_restrict_unprivileged_userns=0/);
+    assert.match(withProfile.fix, /\/etc\/apparmor\.d\/disable\//);
+    assert.match(withProfile.fix, /--sandbox-engine docker/);
+
+    const withoutProfile = explainSrtStartFailure(NESTED_USERNS_REFUSED, { exists: () => false });
+    assert.equal(withoutProfile.code, "ERR_SRT_USERNS_RESTRICTED");
+    assert.doesNotMatch(withoutProfile.fix, /apparmor_parser/, "no profile to unload on this host");
+
+    const bwrap = explainSrtStartFailure("bwrap: setting up uid map: Permission denied\n", { exists: () => false });
+    assert.equal(bwrap.code, "ERR_SRT_USERNS_DISABLED");
+    assert.match(bwrap.fix, /sysctl\.d/);
+
+    assert.equal(explainSrtStartFailure("cat: missing.txt: No such file or directory\n"), null);
+    assert.equal(explainSrtStartFailure(""), null);
+});
+
+test("probeSrt runs a trivial command with generated settings and reports why srt refused it", () => {
+    const srt = { ok: true, bin: "srt", version: SRT_TESTED_VERSION };
+    let seen;
+    const ok = probeSrt(srt, {
+        env: { PATH: "/usr/bin", HOME: os.homedir() },
+        exec: (file, args, options) => {
+            const settingsFile = args[args.indexOf("--settings") + 1];
+            seen = { file, args, options, settingsFile, settings: JSON.parse(fs.readFileSync(settingsFile, "utf8")) };
+            return { status: 0, stdout: "", stderr: "" };
+        },
+    });
+    assert.deepEqual(ok, { ok: true });
+    assert.equal(seen.file, "srt");
+    assert.deepEqual(seen.args.slice(seen.args.indexOf("--")), ["--", "true"]);
+    assert.equal(seen.options.cwd, seen.settings.filesystem.allowRead[0], "the probe runs from its own empty project");
+    assert.equal(seen.options.env.TMPDIR, seen.settings.filesystem.allowWrite.find((entry) => entry.endsWith(`${path.sep}tmp`)));
+    assert.deepEqual(seen.settings.network.allowedDomains, [], "the probe gets no network");
+    assert.equal(fs.existsSync(seen.settingsFile), false, "the probe removes its run directory");
+
+    const refused = probeSrt(srt, { exec: () => ({ status: 1, stdout: "", stderr: NESTED_USERNS_REFUSED }), exists: () => true });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "ERR_SRT_USERNS_RESTRICTED");
+    assert.match(refused.fix, /apparmor_parser -R/);
+
+    const other = probeSrt(srt, { exec: () => ({ status: 1, stdout: "", stderr: "Error: ripgrep (rg) not found\n" }) });
+    assert.equal(other.code, "ERR_SRT_PROBE_FAILED");
+    assert.match(other.error, /ripgrep \(rg\) not found/);
+    assert.equal(other.fix, undefined);
+
+    const hung = probeSrt(srt, { timeoutMs: 5000, exec: () => ({ status: null, error: Object.assign(new Error("spawnSync srt ETIMEDOUT"), { code: "ETIMEDOUT" }) }) });
+    assert.match(hung.error, /did not finish within 5s/);
+
+    assert.equal(probeSrt({ ok: false, error: "not found" }).code, "ERR_SRT_NOT_FOUND");
+});
+
+function refusedChild() {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.pid = 0;
+    setImmediate(() => {
+        child.stderr.end(NESTED_USERNS_REFUSED);
+        child.stdout.end();
+        setImmediate(() => child.emit("close", 1, null));
+    });
+    return child;
+}
+
+test("executeSandboxedProcess explains an srt run the host refused, after srt's own error", { skip: process.platform === "win32" ? "Hetzer runs srt on macOS and Linux only" : false }, async () => {
+    const project = tempDir("hetzer-srt-refused-");
+    try {
+        const errStream = new PassThrough();
+        let errText = "";
+        errStream.on("data", (chunk) => { errText += chunk; });
+        const result = await executeSandboxedProcess({
+            root: project, sandbox: true, sandboxEngine: "srt", sandboxMountDir: project, command: "node", commandArgs: ["-e", "1"],
+        }, {
+            baseEnv: { PATH: "/usr/bin", HOME: "/home/x" },
+            execSyncFn: (cmd) => (cmd === "srt" ? { status: 0, stdout: SRT_TESTED_VERSION } : { status: 1 }),
+            spawnFn: () => refusedChild(),
+            outStream: new PassThrough(),
+            errStream,
+        });
+        assert.equal(result.status, 1);
+        assert.ok(errText.indexOf("apply-seccomp") < errText.indexOf("[hetzer] srt could not start its sandbox"), errText);
+        assert.match(errText, /so the command did not run/);
+        assert.match(errText, /\[hetzer\] Fix:\n\[hetzer\] {3}/);
+        assert.match(errText, /kernel\.apparmor_restrict_unprivileged_userns=0/);
+    } finally {
+        fs.rmSync(project, { recursive: true, force: true });
+    }
+});
+
+test("an interactive srt run on Linux stops before it starts when the host refuses srt", { skip: process.platform === "linux" ? false : "the pre-flight run is Linux only" }, async () => {
+    const project = tempDir("hetzer-srt-agent-refused-");
+    let spawned = false;
+    try {
+        await assert.rejects(executeSandboxedProcess({
+            root: project, sandbox: true, sandboxEngine: "srt", sandboxMountDir: project, interactive: true, command: "node", commandArgs: [],
+        }, {
+            baseEnv: { PATH: "/usr/bin", HOME: "/home/x" },
+            execSyncFn: (cmd, args = []) => (cmd !== "srt" ? { status: 1 }
+                : (args[0] === "--version" ? { status: 0, stdout: SRT_TESTED_VERSION } : { status: 1, stdout: "", stderr: NESTED_USERNS_REFUSED })),
+            spawnFn: () => { spawned = true; return fakeChild(); },
+        }), (error) => error.code === "ERR_SANDBOX_ENGINE_UNAVAILABLE" && /cannot start a sandbox on this host/.test(error.message) && /Fix:\n {2}/.test(error.message));
+        assert.equal(spawned, false, "the agent is not started");
+    } finally {
+        fs.rmSync(project, { recursive: true, force: true });
+    }
+});
+
 test("executeSandboxedProcess with srt refuses brokered credentials before resolving them", { skip: process.platform === "win32" ? "Hetzer runs srt on macOS and Linux only" : false }, async () => {
     let spawned = false;
     await assert.rejects(executeSandboxedProcess({
@@ -286,6 +406,10 @@ const realSrt = detectSrt();
 // CI sets HETZER_SRT_REQUIRED=1 on the job that installs srt, so a broken install fails instead of skipping.
 test("srt is installed where it is required", { skip: process.env.HETZER_SRT_REQUIRED === "1" ? false : "HETZER_SRT_REQUIRED is not set" }, () => {
     assert.equal(realSrt.ok, true, realSrt.error);
+});
+test("probeSrt finds that the installed srt can start a sandbox on this host", { skip: realSrt.ok ? false : "srt is not installed" }, () => {
+    const probe = probeSrt(realSrt);
+    assert.equal(probe.ok, true, [probe.error, probe.fix].filter(Boolean).join("\n"));
 });
 test("srt enforces the generated settings: home and Hetzer files unreadable, writes confined", { skip: realSrt.ok ? false : "srt is not installed" }, () => {
     const home = tempDir("hetzer-srt-real-home-");
@@ -348,17 +472,23 @@ test("srt network allowlist: a listed host is reachable and an unlisted one is n
     try {
         const project = path.join(home, "proj");
         fs.mkdirSync(project);
+        // curl checks certificates against Node's bundled roots, not the host store. On macOS, curl asks trustd
+        // for a root its own bundle lacks, and srt blocks trustd unless its weaker network isolation is on,
+        // which Hetzer does not enable. This test is about the allowlist, so the host trust store stays out of it.
+        const caFile = path.join(project, "ca-roots.pem");
+        fs.writeFileSync(caFile, `${tls.rootCertificates.join("\n")}\n`);
         writeSrtSettings(run.settingsFile, buildSrtSettings({
             mountDir: project, homeDir: home, tmpDir: run.tmpDir, settingsFile: run.settingsFile, allowHosts: ["example.com"],
         }));
-        const sandboxed = (url) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command: "curl", commandArgs: ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", url] }), {
+        const sandboxed = (url) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command: "curl", commandArgs: ["-sS", "--cacert", caFile, "-o", "/dev/null", "-w", "%{http_code}", "-m", "20", url] }), {
             cwd: project, encoding: "utf8", timeout: 60000,
             env: { PATH: process.env.PATH, HOME: home, LANG: "C", TMPDIR: run.tmpDir },
         });
         const allowed = sandboxed("https://example.com/");
         assert.equal(allowed.status, 0, `the listed host must be reachable: ${allowed.stderr}`);
+        assert.match(allowed.stdout, /^[23]\d\d$/, `the listed host must answer over HTTP: ${allowed.stdout}`);
         const denied = sandboxed("https://www.iana.org/");
-        assert.notEqual(denied.status === 0 && denied.stdout.startsWith("2"), true, "an unlisted host must not be reachable");
+        assert.notEqual(denied.status === 0 && /^[23]/.test(denied.stdout), true, "an unlisted host must not be reachable");
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(run.dir, { recursive: true, force: true });

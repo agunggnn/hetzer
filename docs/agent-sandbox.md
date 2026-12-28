@@ -63,13 +63,42 @@ hetzer doctor        # shows "Sandbox (srt) : 0.0.78 [OK]"
 ```bash
 sudo apt-get install -y bubblewrap socat ripgrep     # Debian/Ubuntu
 npm install -g @anthropic-ai/sandbox-runtime@0.0.78
-# Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; bubblewrap needs them:
+# Ubuntu 24.04 and later restrict unprivileged user namespaces through AppArmor; bubblewrap needs them:
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 hetzer doctor
 ```
 
 The sysctl change applies to the whole machine until reboot (persist it in `/etc/sysctl.d/` if you accept it).
 Read your distribution's notes before relaxing it on a shared host.
+
+**Ubuntu 25.04 and later (26.04 LTS included).** These releases also load the AppArmor profile
+`/etc/apparmor.d/bwrap-userns-restrict`. It attaches to `/usr/bin/bwrap` and runs every process bubblewrap starts
+without capabilities, whatever the sysctl says. srt's seccomp helper is such a process and needs `CAP_SYS_ADMIN` in a
+nested user namespace, so every srt run fails before the command starts with:
+
+```
+apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied
+```
+
+srt 0.0.84, the newest release in December 2026, needs the same nested namespace. `hetzer doctor` runs a trivial
+command through srt, so on such a host it shows `Sandbox (srt) : 0.0.78, but it cannot start a sandbox on this host
+[WARN]` with an issue that gives the fix, and `hetzer exec --sandbox-engine srt` and `hetzer agent` print the same fix
+instead of only srt's error. The command never runs unsandboxed. To use srt there, unload the profile as well as
+setting the sysctl:
+
+```bash
+sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+# to keep both after a reboot:
+sudo ln -s /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-srt-userns.conf
+hetzer doctor
+```
+
+This returns the machine to the Ubuntu 24.04 setup with the sysctl relaxed: unprivileged processes can again create
+user namespaces that hold capabilities, which the profile was added to limit. A deny in that profile cannot be
+overridden from `/etc/apparmor.d/local/`, so there is no narrower switch. If you would rather keep the profile, use a
+container engine (`--sandbox-engine docker` or `podman`).
 
 ### What srt allows, run by run
 

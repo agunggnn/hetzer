@@ -458,6 +458,26 @@ function ensureParent(file) {
 }
 
 /**
+ * SQLite reports a vault it cannot open or create as "unable to open database file", without the path.
+ * Name the file and the usual causes so the person can fix it; other errors pass through unchanged.
+ */
+export function vaultOpenError(error, dbPath) {
+    const message = String(error?.message || error);
+    const code = error?.code;
+    const cannotOpen = /unable to open database file/i.test(message) || ["EACCES", "EPERM", "ENOTDIR", "EEXIST"].includes(code);
+    if (!cannotOpen) return error;
+    const wrapped = new Error(
+        `Cannot open the vault at ${dbPath} (${message}). ` +
+        "Check that this path is a file, not a folder, and that its folder is writable by you " +
+        "(on Windows, Controlled Folder Access, OneDrive or another sync tool can block it). " +
+        "Run 'hetzer doctor' to see which workspace is in use, or run the command from your project folder after 'hetzer init'.",
+    );
+    wrapped.code = "ERR_VAULT_OPEN_FAILED";
+    wrapped.cause = error;
+    return wrapped;
+}
+
+/**
  * The on-disk vault format this build reads and writes. A vault stamped with a higher number was made
  * by a newer Hetzer and is refused before anything in it is changed. A vault without a stamp predates
  * the marker and is version 1. Builds before the marker do not check it, so the protection starts here.
@@ -491,8 +511,12 @@ export class Grimoire {
         this.dbPath = resolvedDb;
         this.masterKey = normalizeMasterKey(masterKey);
         this.auditLogFile = resolveVaultAuditLogFile({ auditLogFile, dbPath: resolvedDb });
-        ensureParent(this.dbPath);
-        this.db = new DatabaseSync(this.dbPath);
+        try {
+            ensureParent(this.dbPath);
+            this.db = new DatabaseSync(this.dbPath);
+        } catch (error) {
+            throw vaultOpenError(error, this.dbPath);
+        }
         try {
             // Before the first query: another process opening, migrating or closing the same vault can hold the
             // file for a moment, and without a timeout that first query fails at once with "database is locked".
@@ -502,7 +526,7 @@ export class Grimoire {
             this._initSchema();
         } catch (error) {
             try { this.db.close(); } catch {}
-            throw error;
+            throw vaultOpenError(error, this.dbPath);
         }
         if (!this._meta("format_version")) this._setMeta("format_version", String(VAULT_FORMAT_VERSION));
         if (this.dbPath !== ":memory:") {

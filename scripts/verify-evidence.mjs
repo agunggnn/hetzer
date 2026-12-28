@@ -32,7 +32,7 @@ import * as sdk from "../sdk/index.mjs";
 import { createHetzer, SDK_ERROR_CODES } from "../sdk/index.mjs";
 import { createToolCatalog } from "../cli/mcp/catalog.mjs";
 import { DEFAULT_SANDBOX_IMAGE, executeSandboxedProcess, resolveSandboxMount, selectSandboxEngine } from "../cli/vault/sandbox.mjs";
-import { buildSrtArgs, buildSrtSettings, createSrtRunDir, detectSrt, writeSrtSettings } from "../cli/vault/srt-sandbox.mjs";
+import { buildSrtArgs, buildSrtSettings, createSrtRunDir, detectSrt, explainSrtStartFailure, probeSrt, writeSrtSettings } from "../cli/vault/srt-sandbox.mjs";
 import {
     assertNoSensitivePathAccess,
     assertNoUntrustedDownloader,
@@ -1606,8 +1606,20 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
         checks.allowlistSelectsSrt = selectSandboxEngine({ sandboxAllowHosts: ["api.github.com"] }, { execSyncFn: docker, baseEnv: {}, platform: "linux" }).type === "srt";
         checks.allowlistWithContainerRefused = refused(() => selectSandboxEngine({ sandboxEngine: "docker", sandboxAllowHosts: ["api.github.com"] }, { execSyncFn: docker, baseEnv: {}, platform: "linux" }));
 
+        // The start-up refusal the GitHub ubuntu-26.04 image gives every srt run is named, with its fix, not passed off as unknown.
+        const nestedUsernsRefused = explainSrtStartFailure(
+            "apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied",
+            { exists: () => true },
+        );
+        checks.hostRefusalExplained = nestedUsernsRefused?.code === "ERR_SRT_USERNS_RESTRICTED" && /apparmor_parser -R/.test(nestedUsernsRefused.fix);
+
         const realSrt = detectSrt();
-        if (realSrt.ok) {
+        // A host that refuses srt's namespaces (named by probeSrt) has no srt enforcement to check, like a host
+        // without srt. The CI job that installs srt requires enforcedByRealSrt, so it cannot pass this way.
+        const realProbe = realSrt.ok ? probeSrt(realSrt) : null;
+        if (realSrt.ok && !realProbe.ok && realProbe.fix) {
+            enforcement = `srt ${realSrt.version} is installed but this host refuses it (${realProbe.code}); not checked here`;
+        } else if (realSrt.ok) {
             writeSrtSettings(run.settingsFile, settings);
             const sandboxed = (command, args) => spawnSync(realSrt.bin, buildSrtArgs({ settingsFile: run.settingsFile, command, commandArgs: args }), {
                 cwd: plan.mountDir, encoding: "utf8", timeout: 60000, env: { PATH: process.env.PATH, HOME: home, LANG: "C", TMPDIR: run.tmpDir },
@@ -1631,14 +1643,14 @@ FORBIDDEN_TOKEN=secretRef:forbidden-token
     recordTest({
         id: "VERIFY-SEC-017",
         name: "Container-Free srt Sandbox Settings and Engine Selection",
-        target: "cli/vault/srt-sandbox.mjs -> buildSrtSettings(), detectSrt(); cli/vault/sandbox.mjs -> selectSandboxEngine(), executeSandboxedProcess()",
+        target: "cli/vault/srt-sandbox.mjs -> buildSrtSettings(), detectSrt(), probeSrt(), explainSrtStartFailure(); cli/vault/sandbox.mjs -> selectSandboxEngine(), executeSandboxedProcess()",
         threat: "Code running in the sandbox reads credentials under the home directory or the Hetzer files in the project, writes start-up files or Git hooks that run on the host later, or sends data to any host",
         input: "A temporary home directory with ~/.ssh, a project inside it with .env and .git/hooks; requests to re-open ~/.ssh, write the home directory, allow every host, and use an allowlist with a container engine",
-        method: "Build the settings Hetzer passes to srt and inspect them; run the refusals; select engines with a fake probe; when srt is installed, run cat, touch and sh under srt with those settings and check the host file system afterwards",
-        expected: "Home and credential stores read-denied, project re-allowed with .env still hidden, writes only to the project and the run's own temporary directory, no network without a listed host; the unsafe requests refused; allowlist options select srt and are refused with a container engine; under a real srt the project is readable, the key and .env are not, and a hook or a file outside the project does not reach the host",
+        method: "Build the settings Hetzer passes to srt and inspect them; run the refusals; select engines with a fake probe; classify the Ubuntu 26.04 start-up refusal; when srt is installed and the host lets it start, run cat, touch and sh under srt with those settings and check the host file system afterwards",
+        expected: "Home and credential stores read-denied, project re-allowed with .env still hidden, writes only to the project and the run's own temporary directory, no network without a listed host; the unsafe requests refused; allowlist options select srt and are refused with a container engine; the refused nested user namespace is named with the AppArmor fix; under a real srt the project is readable, the key and .env are not, and a hook or a file outside the project does not reach the host",
         observed: Object.entries(checks).map(([name, value]) => `${name}: ${value}`).join(". ") + `. Enforcement: ${enforcement}.`,
         pass,
-        boundary: "srt is an external program (Anthropic sandbox-runtime, tested with 0.0.78) using sandbox-exec on macOS and bubblewrap with seccomp on Linux; Hetzer generates its policy and does not reimplement it. Kernel and sandbox vulnerabilities are outside it. Every --sandbox-allow-read, --sandbox-allow-write and --sandbox-allow-host entry is reachable. Hetzer's extra project paths are denied only when they exist. Brokered credentials are refused under srt. The network allowlist is exercised by cli/vault/srt-sandbox.test.mjs where CI enables it, not by this protocol.",
+        boundary: "srt is an external program (Anthropic sandbox-runtime, tested with 0.0.78) using sandbox-exec on macOS and bubblewrap with seccomp on Linux; Hetzer generates its policy and does not reimplement it. Kernel and sandbox vulnerabilities are outside it. Every --sandbox-allow-read, --sandbox-allow-write and --sandbox-allow-host entry is reachable. Hetzer's extra project paths are denied only when they exist. Brokered credentials are refused under srt. Where the host refuses srt's namespaces (Ubuntu 25.04 and later load the AppArmor profile bwrap-userns-restrict), srt does not start and Hetzer names the fix; such a host has no real-srt enforcement to check. The network allowlist is exercised by cli/vault/srt-sandbox.test.mjs where CI enables it, not by this protocol.",
     });
 }
 
