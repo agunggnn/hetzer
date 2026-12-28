@@ -486,8 +486,9 @@ test("srt network allowlist: a listed host is reachable and an unlisted one is n
         });
         const allowed = sandboxed("https://example.com/");
         assert.equal(allowed.status, 0, `the listed host must be reachable: ${allowed.stderr}`);
+        assert.match(allowed.stdout, /^[23]\d\d$/, `the listed host must answer over HTTP: ${allowed.stdout}`);
         const denied = sandboxed("https://www.iana.org/");
-        assert.notEqual(denied.status === 0 && denied.stdout.startsWith("2"), true, "an unlisted host must not be reachable");
+        assert.notEqual(denied.status === 0 && /^[23]/.test(denied.stdout), true, "an unlisted host must not be reachable");
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(run.dir, { recursive: true, force: true });

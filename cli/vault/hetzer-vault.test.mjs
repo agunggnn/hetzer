@@ -653,3 +653,23 @@ test("a malformed format marker is refused", () => {
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test("a vault path that cannot be opened names the file and the usual causes", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-vault-open-"));
+    try {
+        const dbPath = path.join(root, "data", "hetzer-vault.db");
+        fs.mkdirSync(dbPath, { recursive: true }); // a folder where the vault file should be
+        assert.throws(
+            () => new Grimoire({ dbPath, masterKey: "a".repeat(64) }),
+            (error) => {
+                assert.equal(error.code, "ERR_VAULT_OPEN_FAILED");
+                assert.ok(error.message.includes(dbPath), error.message);
+                assert.match(error.message, /unable to open database file/);
+                assert.match(error.message, /hetzer doctor/);
+                return true;
+            },
+        );
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

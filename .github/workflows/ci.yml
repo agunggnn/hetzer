@@ -110,7 +110,13 @@ jobs:
         run: command -v rg || brew install ripgrep
       - name: Install sandbox-runtime
         run: |
-          npm install -g "@anthropic-ai/sandbox-runtime@$SRT_VERSION"
+          # A dropped registry connection (ECONNRESET) fails the job before any test runs: retry the install.
+          for attempt in 1 2 3; do
+            npm install -g --fetch-retries=4 "@anthropic-ai/sandbox-runtime@$SRT_VERSION" && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            echo "npm install failed (attempt $attempt); retrying in $((attempt * 15))s"
+            sleep $((attempt * 15))
+          done
           srt --version
           test "$(srt --version | tr -d '[:space:]')" = "$SRT_VERSION"
       - name: Check the version pin matches the code
