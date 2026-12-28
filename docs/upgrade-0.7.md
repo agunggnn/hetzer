@@ -107,3 +107,14 @@ No vault or key format change.
 - When the vault file cannot be opened or created, Hetzer now says which file and why it may be refused
   (`ERR_VAULT_OPEN_FAILED`) instead of SQLite's bare "unable to open database file". Run `hetzer doctor` to see which
   workspace a command uses.
+
+## 0.7.5
+
+Maintenance release; no runtime, vault, key or CLI change. Hetzer still ships with no runtime dependencies.
+
+- Development dependencies: ESLint 10.17 and globals 17.15; minimatch 11.0.28 (GHSA-cf2h-pxjq-68xw) and cross-spawn
+  7.1.2 (GHSA-w3gc-668g-rf8f, a Windows command injection) through ESLint. Neither ships in the published package.
+- CI actions: `actions/setup-node` 7.1.0, `actions/upload-artifact` 7.0.2, `github/codeql-action` 4.39.1, still pinned
+  by commit.
+- The installers' banner reads "Credential guard for AI agents", and the README and two design docs no longer claim
+  "zero plaintext".
