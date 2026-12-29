@@ -424,3 +424,42 @@ test("checkAgentSandboxSafety on Windows does not treat a Compose file as contai
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
 });
+
+test("runDoctor names a vault file this account cannot open and the Windows fix", () => {
+    // The reported case: a vault created under an earlier Windows installation, its file limited to that account.
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-vault-denied-"));
+    try {
+        const exec = () => ({ status: 1, stdout: "", stderr: "not found" });
+        const vaultFile = path.join(tempRoot, "data", "hetzer-vault.db");
+        const seen = [];
+        const vaultAccess = (file) => { seen.push(file); return { exists: true, denied: true, code: "EPERM" }; };
+        const out = collect();
+        const result = withPlatform("win32", () => runDoctor({ root: tempRoot, defaultHome: "", exec, out, vaultAccess }));
+        assert.deepEqual(seen, [vaultFile]);
+        assert.ok(out.text.includes(`Vault File        : ${vaultFile}, your account cannot open it (EPERM) [FAIL]`), out.text);
+        const issue = result.issues.find((entry) => /Cannot Open the Vault File/.test(entry.title));
+        assert.ok(issue, "the refused vault is an issue");
+        assert.match(issue.detail, /another Windows installation/);
+        assert.match(issue.solution, /takeown \/F/);
+        assert.match(issue.solution, /icacls .* \/reset/);
+        assert.equal(result.ok, false);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor shows an openable vault file as OK and says nothing when there is none", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-doctor-vault-ok-"));
+    try {
+        const exec = () => ({ status: 1, stdout: "", stderr: "not found" });
+        const withVault = collect();
+        const okResult = runDoctor({ root: tempRoot, defaultHome: "", exec, out: withVault, vaultAccess: () => ({ exists: true, denied: false }) });
+        assert.match(withVault.text, /Vault File {8}: .*hetzer-vault\.db \[OK\]/);
+        assert.equal(okResult.issues.some((entry) => /Vault File/.test(entry.title)), false);
+        const noVault = collect();
+        runDoctor({ root: tempRoot, defaultHome: "", exec, out: noVault });
+        assert.doesNotMatch(noVault.text, /Vault File/);
+    } finally {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
