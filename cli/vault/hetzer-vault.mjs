@@ -458,14 +458,61 @@ function ensureParent(file) {
 }
 
 /**
+ * Whether this account may open an existing vault file for reading and writing. SQLite reports a refusal only as
+ * "unable to open database file", so this names the cause. A missing file is not a refusal: the vault is created.
+ */
+export function checkVaultFileAccess(dbPath, { open = fs.openSync, close = fs.closeSync } = {}) {
+    if (!dbPath || dbPath === ":memory:") return { exists: false, denied: false };
+    try {
+        if (!fs.statSync(dbPath).isFile()) return { exists: false, denied: false };
+    } catch {
+        return { exists: false, denied: false };
+    }
+    try {
+        close(open(dbPath, "r+"));
+        return { exists: true, denied: false };
+    } catch (error) {
+        return { exists: true, denied: ["EACCES", "EPERM"].includes(error?.code), code: error?.code };
+    }
+}
+
+/** How to give a vault file that refuses this account back to it. */
+export function vaultAccessFix(dbPath, platform = process.platform) {
+    return platform === "win32"
+        ? `In PowerShell opened as Administrator:\n    takeown /F "${dbPath}"\n    icacls "${dbPath}" /reset\n`
+            + "Then run the command again from a normal PowerShell; Hetzer limits the file to your account again when it opens it."
+        : `Give the file back to your account:\n    sudo chown "$(id -un)" "${dbPath}"\n    chmod 600 "${dbPath}"`;
+}
+
+/** Why a vault file refuses this account, for the open error and 'hetzer doctor'. */
+export function vaultAccessDeniedReason(platform = process.platform) {
+    return platform === "win32"
+        ? "Hetzer limits this file to the Windows account that created it, so another account cannot open it. "
+            + "This happens when the vault was created under another user account or another Windows installation "
+            + "(for example after reinstalling Windows and keeping the drive)."
+        : "The file belongs to another user or its permissions leave you no read and write access "
+            + "(for example after creating the vault with sudo).";
+}
+
+/**
  * SQLite reports a vault it cannot open or create as "unable to open database file", without the path.
  * Name the file and the usual causes so the person can fix it; other errors pass through unchanged.
  */
-export function vaultOpenError(error, dbPath) {
+export function vaultOpenError(error, dbPath, { access = checkVaultFileAccess, platform = process.platform } = {}) {
     const message = String(error?.message || error);
     const code = error?.code;
     const cannotOpen = /unable to open database file/i.test(message) || ["EACCES", "EPERM", "ENOTDIR", "EEXIST"].includes(code);
     if (!cannotOpen) return error;
+    const fileAccess = access(dbPath);
+    if (fileAccess.denied) {
+        const denied = new Error(
+            `Your account is not allowed to open the vault at ${dbPath} (${fileAccess.code}). `
+            + `${vaultAccessDeniedReason(platform)}\n${vaultAccessFix(dbPath, platform)}`,
+        );
+        denied.code = "ERR_VAULT_ACCESS_DENIED";
+        denied.cause = error;
+        return denied;
+    }
     const wrapped = new Error(
         `Cannot open the vault at ${dbPath} (${message}). ` +
         "Check that this path is a file, not a folder, and that its folder is writable by you " +

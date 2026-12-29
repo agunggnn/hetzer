@@ -6,7 +6,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
 import { readAuditEvents, verifyAuditLedger } from "./audit.mjs";
-import { Grimoire, hostBindingError, VAULT_FORMAT_VERSION } from "./hetzer-vault.mjs";
+import { checkVaultFileAccess, Grimoire, hostBindingError, VAULT_FORMAT_VERSION, vaultOpenError } from "./hetzer-vault.mjs";
 import { grantCredentialCommand, setCredential, signExistingGrantsCommand } from "./creds.mjs";
 
 test("Grimoire initializes schema with Gate G0 columns and approved policies table", () => {
@@ -648,6 +648,60 @@ test("a malformed format marker is refused", () => {
             `);
             raw.close();
             assert.throws(() => new Grimoire({ dbPath }), (error) => error.code === "ERR_VAULT_FORMAT_UNSUPPORTED", `marker '${marker}'`);
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a vault file that refuses this account says so and how to get it back", () => {
+    const sqliteError = Object.assign(new Error("unable to open database file"), { code: "ERR_SQLITE_ERROR" });
+    const denied = () => ({ exists: true, denied: true, code: "EPERM" });
+    const dbPath = "D:\\github\\data\\hetzer-vault.db";
+
+    const windows = vaultOpenError(sqliteError, dbPath, { access: denied, platform: "win32" });
+    assert.equal(windows.code, "ERR_VAULT_ACCESS_DENIED");
+    assert.equal(windows.cause, sqliteError);
+    assert.ok(windows.message.includes(dbPath), windows.message);
+    assert.match(windows.message, /another Windows installation/);
+    assert.match(windows.message, /takeown \/F "D:\\github\\data\\hetzer-vault\.db"/);
+    assert.match(windows.message, /icacls "D:\\github\\data\\hetzer-vault\.db" \/reset/);
+
+    const linux = vaultOpenError(sqliteError, "/srv/data/hetzer-vault.db", { access: denied, platform: "linux" });
+    assert.equal(linux.code, "ERR_VAULT_ACCESS_DENIED");
+    assert.match(linux.message, /sudo chown/);
+
+    // A file the account can open keeps the general message; other errors pass through unchanged.
+    const allowed = () => ({ exists: true, denied: false });
+    assert.equal(vaultOpenError(sqliteError, dbPath, { access: allowed }).code, "ERR_VAULT_OPEN_FAILED");
+    const other = new Error("database disk image is malformed");
+    assert.equal(vaultOpenError(other, dbPath, { access: denied }), other);
+});
+
+test("checkVaultFileAccess reports a missing file as creatable and a refused open as denied", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "hetzer-vault-access-"));
+    try {
+        const dbPath = path.join(root, "hetzer-vault.db");
+        assert.deepEqual(checkVaultFileAccess(dbPath), { exists: false, denied: false });
+        assert.deepEqual(checkVaultFileAccess(":memory:"), { exists: false, denied: false });
+        fs.writeFileSync(dbPath, "");
+        assert.deepEqual(checkVaultFileAccess(dbPath), { exists: true, denied: false });
+        const refuse = () => { throw Object.assign(new Error("operation not permitted"), { code: "EPERM" }); };
+        assert.deepEqual(checkVaultFileAccess(dbPath, { open: refuse }), { exists: true, denied: true, code: "EPERM" });
+
+        // A real refusal, where file modes apply (root and Windows ignore them).
+        const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+        if (process.platform !== "win32" && !isRoot) {
+            fs.chmodSync(dbPath, 0o000);
+            try {
+                assert.equal(checkVaultFileAccess(dbPath).denied, true);
+                assert.throws(
+                    () => new Grimoire({ dbPath, masterKey: "a".repeat(64) }),
+                    (error) => error.code === "ERR_VAULT_ACCESS_DENIED" && /chmod 600/.test(error.message),
+                );
+            } finally {
+                fs.chmodSync(dbPath, 0o600);
+            }
         }
     } finally {
         fs.rmSync(root, { recursive: true, force: true });

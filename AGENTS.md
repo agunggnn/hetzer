@@ -1,6 +1,6 @@
 # Hetzer Contributor & Agent Guidance
 
-> **Version**: v0.7.5 | **Verify**: `npm run check && npm test && npm run verify`
+> **Version**: v0.7.6 | **Verify**: `npm run check && npm test && npm run verify`
 
 ---
 

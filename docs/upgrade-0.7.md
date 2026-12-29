@@ -118,3 +118,15 @@ Maintenance release; no runtime, vault, key or CLI change. Hetzer still ships wi
   by commit.
 - The installers' banner reads "Credential guard for AI agents", and the README and two design docs no longer claim
   "zero plaintext".
+
+## 0.7.6
+
+No vault or key format change. When your account is not allowed to open an existing vault file, Hetzer now says so
+(`ERR_VAULT_ACCESS_DENIED`) instead of SQLite's "unable to open database file", and gives the fix. `hetzer doctor`
+shows a `Vault File` line and reports the same problem as an issue.
+
+On Windows Hetzer limits the vault file to the account that created it. A vault created under another account or an
+earlier Windows installation (for example a data drive kept across a Windows reinstall: same user name, different
+account) is refused. In PowerShell opened as Administrator, run `takeown /F <vault file>` and
+`icacls <vault file> /reset`, then run Hetzer from a normal PowerShell; it limits the file to your account again when it
+opens it.

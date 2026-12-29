@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { auditAgentContext } from "../skills/audit.mjs";
+import { checkVaultFileAccess, resolveVaultPath, vaultAccessDeniedReason, vaultAccessFix } from "../vault/hetzer-vault.mjs";
 import { detectContainerEngine } from "../vault/sandbox.mjs";
 import { scanText } from "../vault/sniffer.mjs";
 import { detectSrt, probeSrt, SRT_PACKAGE, SRT_TESTED_VERSION } from "../vault/srt-sandbox.mjs";
@@ -318,7 +319,7 @@ export function checkAgentSandboxSafety(root, { homeDir = os.homedir(), fsModule
     };
 }
 
-export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.stdout, fix = false }) {
+export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.stdout, fix = false, vaultAccess = checkVaultFileAccess }) {
     if (fix) {
         applyDoctorFixes({ root, out });
     }
@@ -398,6 +399,15 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
         out.write(`  Instance Status   : Not yet initialized (Run 'hetzer init') [INFO]\n`);
     }
 
+    // Vault file access: SQLite reports a refused file only as "unable to open database file".
+    const vaultFile = resolveVaultPath(root) || path.join(root, "data", "hetzer-vault.db");
+    const vaultCheck = vaultAccess(vaultFile);
+    if (vaultCheck.exists) {
+        out.write(vaultCheck.denied
+            ? `  Vault File        : ${vaultFile}, your account cannot open it (${vaultCheck.code}) [FAIL]\n`
+            : `  Vault File        : ${vaultFile} [OK]\n`);
+    }
+
     // Agent Context & Guidance Status
     const agentContextCheck = checkAgentContextHealth(root);
     if (agentContextCheck.configured) {
@@ -445,6 +455,13 @@ export function runDoctor({ root, defaultHome, exec = spawnSync, out = process.s
                 : srtCheck.ok
                     ? `Fix srt as the srt issue describes, or use Docker or Podman. ${dockerFix}`
                     : `Install the container-free srt engine:\n    npm install -g ${SRT_PACKAGE}@${SRT_TESTED_VERSION}\nOr use Docker or Podman. ${dockerFix}`,
+        });
+    }
+    if (vaultCheck.denied) {
+        issues.push({
+            title: "Your Account Cannot Open the Vault File",
+            detail: `${vaultAccessDeniedReason(osInfo.platform)} Every vault command fails with "unable to open database file".`,
+            solution: vaultAccessFix(vaultFile, osInfo.platform),
         });
     }
     if (keyInWorkspace) {
