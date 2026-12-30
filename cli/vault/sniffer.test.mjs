@@ -71,6 +71,31 @@ test("sniffer skips NAME=<hex> identifiers and checksums but still flags hex val
     assert.equal(high(`HETZER_INSTANCE_ID=${mixed}\n`).length, 1, "a non-hex value is scored as before");
 });
 
+test("sniffer accepts secretRef assignments and readable paths but not secrets placed next to them", () => {
+    const high = (text) => scanText(text).matches.filter((item) => item.type === "high_entropy").map((item) => item.value);
+    const random = ["A7fK2mQ9", "xR4vN8pL", "3sT6yW1c", "D5hJ0uBz"].join("");
+    const lower = ["k7f2mq9x", "r4vn8pl3", "st6yw1cd", "5hj0ubze"].join("");
+
+    const refLine = "CLOUDFLARE_API_TOKEN=secretRef";
+    assert.ok(shannonEntropy(refLine) >= 4.3, "the line must be one the entropy rule used to flag");
+    assert.deepEqual(high(`${refLine}:cloudflare-api-token\n`), []);
+    assert.equal(high(`${refLine}\n`).length, 1, "without an id after it, this is not a reference");
+    assert.deepEqual(high(`API_KEY=secretRef:${random}\n`), [random], "a raw value in place of the id stays a finding");
+
+    for (const file of [
+        "docs/reports/20260115-093042-weekly-backup-summary",
+        "docs/implementation/RELEASE_CHECKLIST_AND_BACKUP_PLAN",
+    ]) {
+        assert.ok(shannonEntropy(file) >= 4.3, `${file} must be one the entropy rule used to flag`);
+        assert.deepEqual(high(`See ${file}.md\n`), []);
+    }
+    for (const secret of [random, lower]) {
+        assert.equal(high(`https://hooks.example.com/api/deployment/notifications/production/${secret}\n`).length, 1);
+    }
+    const base64 = ["wJalrXUt", "nFEMI/K7", "MDENG/bP", "xRfiCYzQ", "9mT4vKe2"].join("");
+    assert.deepEqual(high(`value ${base64}\n`), [base64], "slashes in base64 do not make it a path");
+});
+
 test("sniffer ignores agent tool and call IDs including toolu_ prefixes", () => {
     const claudeToolId = "toolu_01A5b8GzK2mQ9xR4vN8pL3sT";
     assert.ok(shannonEntropy(claudeToolId) >= 4.3);

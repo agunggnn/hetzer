@@ -102,6 +102,26 @@ export function shannonEntropy(value) {
     return entropy;
 }
 
+function averageWordLength(value) {
+    const words = value.match(/[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+/g);
+    return words ? words.reduce((sum, word) => sum + word.length, 0) / words.length : 0;
+}
+
+/**
+ * True for a slash-separated path made of readable words, such as docs/audits/RELEASE_NOTES.
+ * Random text breaks into much shorter "words". Every long chunk is judged by itself, so a random
+ * value at the end of a readable path (a webhook URL, for example) is still a finding.
+ */
+function isReadablePath(value) {
+    if (!value.includes("/") || /[+=]/.test(value) || averageWordLength(value) < 4) return false;
+    return value.split(/[/_-]/).every((chunk) => chunk.length < 12
+        || (/^(?:[A-Za-z]+|\d+)$/.test(chunk) && averageWordLength(chunk) >= 4));
+}
+
+// NAME=secretRef:<id> is the recommended form. The candidate pattern stops at ":", so it arrives as
+// NAME=secretRef. The id itself is scanned separately.
+const SECRET_REF_ASSIGNMENT = /^(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9_]*)=secretRef$/;
+
 export function scanText(text) {
     const start = performance.now();
     if (quickBailout(text)) {
@@ -146,6 +166,8 @@ export function scanText(text) {
     while ((candidate = candidatePattern.exec(text)) !== null) {
         const val = candidate[0];
         if (NON_SECRET_PREFIXES.some((prefix) => val.startsWith(prefix))) continue;
+        if (SECRET_REF_ASSIGNMENT.test(val) && text[candidate.index + val.length] === ":") continue;
+        if (isReadablePath(val)) continue;
         if (/^[0-9a-fA-F]+$/.test(val)) continue; // Git commit hashes, MD5, SHA256 checksums
         const assignment = ASSIGNMENT.exec(val);
         if (assignment && !SENSITIVE_NAME.test(assignment[1])) continue; // HETZER_INSTANCE_ID=<hex>, COMMIT_SHA=<hex>

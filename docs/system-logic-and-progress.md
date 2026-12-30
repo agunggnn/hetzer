@@ -57,6 +57,7 @@ sequenceDiagram
 - multiline PKCS#8 keys and credentialed database URLs are detected;
 - subprocess execution timeout guard terminates runaway/hanging processes within configured budgets and redacts emitted output;
 - generic high-entropy candidates are detected without duplicating overlapping provider matches;
+- `NAME=secretRef:<id>` lines and slash-separated paths made of readable words are not reported as high-entropy candidates;
 - `NAME=<hex>` identifiers and checksums are skipped like bare hex unless the name marks a secret (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `AUTH`, `CREDENTIAL`, `PRIVATE`, `SIGNATURE`), which keeps the whole token scored;
 - `init` adds a marked `.gitignore` block for `.env`, `.env.*` (not `.env.example`), the vault file and `.hetzer/`, and keeps the user's own lines;
 - `protect` writes agent guidance only inside the project, names (never values) of plaintext credentials it could not move, and leaves agent apps in the home directory to `hetzer skill install`, which updates only apps that are installed;
