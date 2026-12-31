@@ -122,6 +122,9 @@ function isReadablePath(value) {
 // NAME=secretRef. The id itself is scanned separately.
 const SECRET_REF_ASSIGNMENT = /^(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9_]*)=secretRef$/;
 
+// NAME=/absolute/path, common in shell scripts and unit files. The path itself must still be readable.
+const PATH_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=(?=\/)/;
+
 export function scanText(text) {
     const start = performance.now();
     if (quickBailout(text)) {
@@ -167,7 +170,7 @@ export function scanText(text) {
         const val = candidate[0];
         if (NON_SECRET_PREFIXES.some((prefix) => val.startsWith(prefix))) continue;
         if (SECRET_REF_ASSIGNMENT.test(val) && text[candidate.index + val.length] === ":") continue;
-        if (isReadablePath(val)) continue;
+        if (isReadablePath(val.replace(PATH_ASSIGNMENT, ""))) continue;
         if (/^[0-9a-fA-F]+$/.test(val)) continue; // Git commit hashes, MD5, SHA256 checksums
         const assignment = ASSIGNMENT.exec(val);
         if (assignment && !SENSITIVE_NAME.test(assignment[1])) continue; // HETZER_INSTANCE_ID=<hex>, COMMIT_SHA=<hex>

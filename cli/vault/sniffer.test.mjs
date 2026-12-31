@@ -92,6 +92,13 @@ test("sniffer accepts secretRef assignments and readable paths but not secrets p
     for (const secret of [random, lower]) {
         assert.equal(high(`https://hooks.example.com/api/deployment/notifications/production/${secret}\n`).length, 1);
     }
+    const pathLine = "CONF_DIR=/etc/fleet-worker/BACKUP_JQX";
+    assert.ok(shannonEntropy(pathLine) >= 4.3, "the line must be one the entropy rule used to flag");
+    assert.deepEqual(high(`${pathLine}\n`), []);
+    for (const secret of [random, lower]) {
+        assert.equal(high(`API_KEY=/${secret}\n`).length, 1, "a slash in front does not hide a secret");
+        assert.equal(high(`HOOK_PATH=/api/deployment/${secret}\n`).length, 1);
+    }
     const base64 = ["wJalrXUt", "nFEMI/K7", "MDENG/bP", "xRfiCYzQ", "9mT4vKe2"].join("");
     assert.deepEqual(high(`value ${base64}\n`), [base64], "slashes in base64 do not make it a path");
 });
