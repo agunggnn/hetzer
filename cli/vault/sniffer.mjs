@@ -107,13 +107,34 @@ function averageWordLength(value) {
     return words ? words.reduce((sum, word) => sum + word.length, 0) / words.length : 0;
 }
 
+// About 100 common letter pairs of English text. Words are full of them; random letters hit one in seven.
+const COMMON_PAIRS = new Set((
+    "th he in er an re on at en nd ti es or te of ed is it al ar st to nt ng se ha as ou io le ve co me de hi ri ro ic ne ea ra "
+    + "ce li ch ll be ma si om ur ca el ta la ns di ho pe ec pr no ct us ac ot il tr ly nc et ut ss so rs un lo wa ge ie wh ee "
+    + "wi em ad ol rt po we na ul ni ts mo ow pa im mi ai sh ir su id os"
+).split(" "));
+
+function looksLikeWords(value) {
+    let pairs = 0;
+    let common = 0;
+    for (const word of value.toLowerCase().match(/[a-z]{2,}/g) || []) {
+        for (let i = 0; i < word.length - 1; i++) {
+            pairs++;
+            if (COMMON_PAIRS.has(word.slice(i, i + 2))) common++;
+        }
+    }
+    return pairs < 10 || common / pairs >= 0.4;
+}
+
 /**
  * True for a slash-separated path made of readable words, such as docs/audits/RELEASE_NOTES.
- * Random text breaks into much shorter "words". Every long chunk is judged by itself, so a random
- * value at the end of a readable path (a webhook URL, for example) is still a finding.
+ * Random text breaks into much shorter "words", and random letters of one case lack common letter
+ * pairs. Every segment and long chunk is judged by itself, so a random value at the end of a readable
+ * path (a webhook URL, for example) is still a finding.
  */
 function isReadablePath(value) {
     if (!value.includes("/") || /[+=]/.test(value) || averageWordLength(value) < 4) return false;
+    if (!value.split("/").every(looksLikeWords)) return false;
     return value.split(/[/_-]/).every((chunk) => chunk.length < 12
         || (/^(?:[A-Za-z]+|\d+)$/.test(chunk) && averageWordLength(chunk) >= 4));
 }
@@ -122,8 +143,9 @@ function isReadablePath(value) {
 // NAME=secretRef. The id itself is scanned separately.
 const SECRET_REF_ASSIGNMENT = /^(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9_]*)=secretRef$/;
 
-// NAME=/absolute/path, common in shell scripts and unit files. The path itself must still be readable.
-const PATH_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=(?=\/)/;
+// NAME=/absolute/path, common in shell scripts, and Environment=NAME=/absolute/path in systemd units.
+// The path itself must still be readable.
+const PATH_ASSIGNMENT = /^(?:Environment=)?[A-Za-z_][A-Za-z0-9_]*=(?=\/)/;
 
 export function scanText(text) {
     const start = performance.now();
