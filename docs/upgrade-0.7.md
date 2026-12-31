@@ -130,3 +130,14 @@ earlier Windows installation (for example a data drive kept across a Windows rei
 account) is refused. In PowerShell opened as Administrator, run `takeown /F <vault file>` and
 `icacls <vault file> /reset`, then run Hetzer from a normal PowerShell; it limits the file to your account again when it
 opens it.
+
+## 0.7.7
+
+No vault, key or CLI change. The scanner reports fewer false high-entropy candidates. It is used by the Git hooks,
+`hetzer sniffer`, `hetzer doctor`, the MCP scan tools and the output redaction of `hetzer exec`:
+
+- `NAME=secretRef:<id>` lines and paths made of readable words, also as `NAME=/absolute/path`, are no longer reported.
+- A random value at the end of such a path is still a candidate. The provider token rules and the redaction of vault
+  credentials by their exact value are unchanged.
+- The high-entropy rule stays a heuristic. Like before, it does not see every random value, in particular ones made of
+  letters of one case.
